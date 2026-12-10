@@ -1,0 +1,358 @@
+<p align="center">
+  <img src="assets/social-preview.png" alt="HasuGit — Shadow Git sandbox and token-saving git shim for AI coding agents" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml"><img src="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.22+">
+  <img src="https://img.shields.io/badge/Dependencies-0%20(stdlib%20only)-2ea44f" alt="Zero Dependencies">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f48fb1" alt="MIT License"></a>
+</p>
+
+# HasuGit (`hgit`)
+
+Per-directory **shadow Git sandbox**, **transparent token-saving `git` shim**, and **squash-promote workflow** for AI coding agents.
+
+Single Go binary (standard library only, zero external dependencies). Zero background daemon. Zero telemetry. Zero network calls. MIT licensed.
+
+---
+
+## Why HasuGit?
+
+AI coding agents run `git status`, `git diff`, `git log`, `git show`, and `git commit` continuously while iterating. Two things break down fast:
+
+1. **Context-window bloat:** Human-targeted `git` output spends tokens on tutorial hints (`(use "git add <file>..." to update what will be committed)`), 4-line unified diff headers, `-U3` context, full 40-char SHAs/emails/RFC dates, lockfile/bundle churn (`package-lock.json`, `Cargo.lock`, `*.min.js`, `dist/*`), and repetitive Windows CRLF warnings.
+2. **Dirty repository history:** Letting an agent commit, amend, and reset directly in `.git` mixes rough intermediate attempts into your real branch history and risks accidental `git push`.
+
+HasuGit combines three pieces in one multi-call binary (invoked as `git` it acts as the shim; invoked as `hgit` it is the management CLI):
+
+1. **Shadow Sandbox (`shadow` mode):** Creates an isolated `.hasu-git/` repository seeded from your real `.git` history (or initialized cleanly in a brand-new folder without `.git`). Agent commits, branches, and rollbacks stay in `.hasu-git/`, `git push` is blocked by default, and your real `.git` stays untouched.
+2. **Transparent Token-Saving Shim:** Intercepts verbose human output on `status`, `diff`, `show`, `log`, and `commit` without changing agent prompts, hooks, or MCP config. Directories without `.hasugit.json` (or with `"enabled": false`) pass straight through to real `git`.
+3. **Squash Promote (`hgit promote`):** Preview working-tree changes against your real `.git`, then land the final result as one clean commit with `hgit promote --squash -m "..."` while re-syncing `.hasu-git/` to the new real `HEAD`.
+
+---
+
+## 30-Second Quickstart
+
+### Install via Go (any OS, Go 1.22+)
+
+```bash
+go install github.com/MaxDeffron/hasugit/cmd/hgit@latest
+hgit shim install
+hgit shim env
+```
+
+### Windows (PowerShell, no admin required)
+
+```powershell
+# 1. Build (if Go is installed) or use bin\hgit.exe, install hgit + shim, and wire PowerShell profiles
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+
+# 2. Open a NEW PowerShell tab, cd into a project, and opt in
+hgit init
+git status
+```
+
+### Linux / WSL / macOS
+
+```bash
+# 1. Build (if Go is installed) or copy dist/<os>-<arch>/hgit, install hgit + shim, and update ~/.bashrc / ~/.zshrc
+./scripts/install.sh
+
+# 2. Open a NEW terminal tab (or source ~/.bashrc / ~/.zshrc), cd into a project, and opt in
+hgit init
+git status
+```
+
+### Everyday loop
+
+```bash
+# Let your agent run normal git commands (status, diff, log, show, add, commit)
+hgit cp "before refactor"                 # explicit shadow checkpoint
+hgit rollback HEAD~1                      # roll back safely (saves refs/hasugit/backups/<ts> first)
+hgit stats                                # inspect local raw vs. delivered token estimates
+
+# Ready to ship into real .git:
+hgit promote                              # preview real `status --short` + `diff --stat`
+hgit promote --squash -m "feat: add csv"  # one clean commit in real .git + re-sync shadow repo
+
+# Escape hatches anytime:
+git --real status                         # single-command bypass
+HASUGIT_OFF=1 git diff                    # env bypass
+hgit off                                  # disable in this project directory
+```
+
+---
+
+## How It Works
+
+```text
+agent / shell runs:  git <args>
+                          │
+                          ▼
+             HasuGit shim (first in PATH)
+                          │
+       walks upward for .hasugit.json (stops at any nested .git)
+                          │
+        ┌─────────────────┴─────────────────┐
+        │ not found / enabled:false /       │ active .hasugit.json
+        │ git --real / HASUGIT_OFF=1        │
+        ▼                                   ▼
+   real system git                 mode == "shadow"?
+   (execve on Unix;                ├─ yes: inject --git-dir=<root>/.hasu-git
+    zero overhead)                 │       --work-tree=<root>, block `push`
+                                   └─ no : run against real .git
+                                            │
+                                   machine flag / non-zero exit / diff --cc?
+                                   ├─ yes: pass stdout & stderr byte-identical
+                                   └─ no : compress status/diff/show/log/commit
+                                           + append local stats to .hasu-git/metrics.jsonl
+```
+
+- **Per-directory opt-in:** Uninitialized folders never see modified output or altered git routing.
+- **No `.gitignore` churn:** `hgit init` writes `.hasugit.json` and `.hasu-git/` into the real repository's `info/exclude` (including git worktrees where `.git` is a `gitdir:` file), so `git --real status` stays clean without modifying tracked `.gitignore`.
+- **Works with or without `.git`:** If `.git` exists, `shadow` mode seeds `.hasu-git/` from it (skip with `--no-seed`). If `.git` does not exist yet, `hgit init` still initializes a working shadow repo in a brand-new folder.
+
+---
+
+## Operating Modes
+
+| Mode | Git repo used | Output compression | `git push` blocked | `checkpoint` / `rollback` / `promote --squash` | Local metrics |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `shadow` *(default)* | `.hasu-git/` | Yes | Yes (override with `--allow-push`) | Yes | Yes |
+| `compress-only` | Real `.git` | Yes | No | No | Yes |
+| `passthrough-log` | Real `.git` | No (byte-identical) | No | No | Yes (baseline logging) |
+
+Switch modes in an initialized directory at any time with `hgit mode <mode>`.
+
+---
+
+## Before & After
+
+### `git status`
+
+**Raw `git status`:**
+```text
+On branch main
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+        modified:   src/cli.js
+        modified:   src/filter.js
+        modified:   package-lock.json
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+        test/export.test.js
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+**HasuGit `git status`:**
+```text
+branch: main
+modified(3): M src/cli.js, M src/filter.js, M package-lock.json
+untracked(1): test/export.test.js
+```
+
+### `git diff`
+
+**Raw `git diff`** emits 4-line `diff --git` / `index` / `---` / `+++` headers per file, 3 lines of context (`-U3`) around every hunk, and thousands of lines of `package-lock.json` churn.
+
+**HasuGit `git diff` (default `"diff_format": "compact"`):**
+```text
+=== M src/filter.js (+4/-1) ===
+@@ -12,4 +12,7 @@ export function filterTasks(tasks, opts) {
+   return tasks.filter((t) => {
+-    if (opts.status && t.status !== opts.status) return false;
++    if (opts.status && t.status !== opts.status) return false;
++    if (opts.tag && !t.tags.includes(opts.tag)) return false;
++    if (opts.priority && t.priority !== opts.priority) return false;
++    if (opts.overdue && (!t.dueDate || t.status === "done" || t.dueDate >= opts.overdue)) return false;
+     return true;
+[hasugit: omitted 1 noisy file(s): package-lock.json (+1420/-1180) — run 'git diff -- <file>' to inspect]
+```
+
+Need a `git apply`-compatible patch? Set `"diff_format": "unified"` in `.hasugit.json` or pass `--patch` / `--binary` / `--full-index`; HasuGit preserves standard `diff --git` / `---` / `+++` headers and sends informational notes to `stderr`.
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| :--- | :--- |
+| `hgit init [--mode <m>] [--diff-format compact\|unified] [--no-seed] [--allow-push]` | Initialize HasuGit in the current directory (`shadow`, `compress-only`, or `passthrough-log`). |
+| `hgit on` / `hgit off` | Enable or disable HasuGit in the current project. |
+| `hgit mode <m>` | Switch between `shadow`, `compress-only`, and `passthrough-log`. |
+| `hgit status` | Show active state, mode, resolved real `git` path, and cumulative local savings. |
+| `hgit checkpoint [msg]` / `hgit cp [msg]` | Snapshot current working tree into `.hasu-git/` (`shadow` mode only). |
+| `hgit rollback [ref]` | Reset working tree to a shadow ref (default `HEAD`). Always saves a safety backup ref `refs/hasugit/backups/<ts>` first (`shadow` mode only). |
+| `hgit promote` | Preview working-tree changes against real `.git` (`status --short` + `diff --stat`) and print the squash command. |
+| `hgit promote --squash -m "<msg>"` | Stage and commit all working-tree changes into real `.git` as one clean commit, then re-sync `.hasu-git/` to the new real `HEAD`. Preserves old shadow history under `refs/hasugit/pre-promote/<ts>`, keeps `metrics.jsonl`, and restores the real index if the commit fails. |
+| `hgit stats [--json] [--reset]` | Display or reset local metrics from `.hasu-git/metrics.jsonl`. |
+| `hgit shim install [--dir <path>]` | Copy the `hgit` binary into `<path>` as `git` (`git.exe` on Windows). |
+| `hgit shim env [--dir <path>]` | Print shell commands to prepend the shim directory to `PATH`. |
+| `hgit version` / `hgit help` | Print version or usage summary. |
+
+### Bypass & Environment Variables
+
+- `git --real <args...>` — bypass both the shadow repo and compression for a single invocation (runs real system `git`).
+- `git --raw <args...>` — keep active repo routing (including `.hasu-git/` in shadow mode) while disabling output compression.
+- `HASUGIT_OFF=1` — disable the shim for the current command or shell (`SHADOWGIT_OFF=1` also honored).
+- `HASUGIT_REAL_GIT=/path/to/git` — override automatic real `git` discovery (`SHADOWGIT_REAL_GIT` also honored).
+
+---
+
+## Configuration Reference (`.hasugit.json`)
+
+Default `.hasugit.json` generated by `hgit init`:
+
+```json
+{
+  "enabled": true,
+  "mode": "shadow",
+  "diff_format": "compact",
+  "context_lines": 1,
+  "max_diff_lines": 180,
+  "max_file_lines": 90,
+  "max_log_entries": 15,
+  "block_remote_push": true,
+  "ignore_patterns": [
+    "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock",
+    "bun.lockb", "Cargo.lock", "go.sum", "poetry.lock", "uv.lock",
+    "Pipfile.lock", "composer.lock", "Gemfile.lock",
+    "*.min.js", "*.min.css", "*.min.json", "*.map", "*.snap",
+    "*.generated.*", "*.pb.go",
+    "dist/*", "build/*", "vendor/*", "node_modules/*"
+  ]
+}
+```
+
+| Field | Default | Meaning |
+| :--- | :--- | :--- |
+| `enabled` | `true` | Master per-directory switch (`hgit on` / `hgit off`). |
+| `mode` | `"shadow"` | `"shadow"`, `"compress-only"`, or `"passthrough-log"`. |
+| `diff_format` | `"compact"` | `"compact"` (`=== M path (+x/-y) ===`) or `"unified"` (valid `git apply` headers; notes go to `stderr`). |
+| `context_lines` | `1` | Diff context lines when `-U<N>` / `--unified=N` / `-W` is not explicitly passed. |
+| `max_diff_lines` | `180` | Total output line cap for multi-file diffs (`0` = unlimited). Remaining files appear as summary headers with a `git diff -- <file>` hint. |
+| `max_file_lines` | `90` | Per-file line cap inside multi-file diffs (`0` = unlimited). Ignored when a path is explicitly requested. |
+| `max_log_entries` | `15` | Default cap on `git log` entries when `-n` / `--max-count` is not explicitly passed (`0` = unlimited). |
+| `block_remote_push` | `true` | Reject `git push` while in `shadow` mode (bypass with `git --real push`). |
+| `ignore_patterns` | *(see above)* | Glob/basename patterns omitted from broad diffs with line-count summaries. Never applied when the path is explicitly requested. |
+
+---
+
+## Comparison: HasuGit vs. RTK vs. ShadowGit + `shadowgit-mcp`
+
+| Dimension | HasuGit (`hgit`) | RTK (`rtk-ai/rtk`) | ShadowGit + `shadowgit-mcp` (`blade47/shadowgit-mcp`) |
+| :--- | :--- | :--- | :--- |
+| **Primary focus** | Git shadow sandbox + transparent `git` output compression + squash promote | Token compression across 100+ developer CLIs (git, tests, linters, docker, cloud) | Automatic background snapshot app + visual AI session review + read-only MCP history |
+| **How agents use it** | Transparent `PATH` shim (`git` works unchanged in any agent/shell, per-directory opt-in) | Agent-specific hooks (e.g., Claude Code `PreToolUse` rewrites `git status` to `rtk git status`) | MCP server (`stdio`) configured per AI client; read-only `git_command` tool against shadow snapshots |
+| **Isolated shadow repo** | Yes (`.hasu-git/`, `checkpoint`, `rollback`, `promote --squash`) | No (runs against real repo) | Yes (continuous background snapshots managed by desktop app) |
+| **CLI output compression** | Git only (`status`, `diff`, `show`, `log`, `commit`, exit-0 CRLF collapse) | Broadest coverage (100+ tools, `rtk gain` dashboard) | Not a CLI output compressor |
+| **Runtime & daemon** | Single Go binary, stdlib-only, zero daemon | Single Rust binary (OSS CLI has no daemon; optional engine components) | Desktop background app (macOS/Windows/Linux) + Node.js MCP server |
+| **License** | MIT | Apache-2.0 (core/OSS edition) / BUSL-1.1 (engine components) | Commercial desktop app (one-time license); `shadowgit-mcp` server is MIT |
+
+**When to choose which:** If you want broad token savings across test runners, linters, `docker`, and package managers, RTK covers far more commands (and pairs cleanly with HasuGit if you exclude git rewrites in RTK). If you want continuous GUI snapshots, visual architecture rules, and MCP session queries, ShadowGit Desktop + `shadowgit-mcp` is built for that. HasuGit is for developers who want a zero-daemon, MIT-licensed, agent-agnostic `git` shim that isolates noisy agent commits and squashes them cleanly into real `.git`.
+
+---
+
+## Controlled A/B Benchmark
+
+We ran a single controlled A/B experiment (**n = 1 per arm**, so treat these numbers as indicative rather than a universal guarantee) on a 3-phase software engineering task in a Node.js CLI repository (`taskledger`): feature implementation, lockfile/minified-fixture refresh, and a multi-commit `git diff` self-review. Both arms received identical prompts and acceptance criteria; the control arm ran `passthrough-log` (unmodified git output) and the treatment arm ran `shadow` mode.
+
+| Metric | Result |
+| :--- | :--- |
+| **A/B total `git` tokens delivered** (all git calls across 3 phases) | **48.9%** |
+| **Internal `git` output token reduction** (all git calls) | **74.2%** |
+| **Lockfile / minified-fixture churn scenario** | **89.4%** |
+| **Correctness & tests** | **8/8** unit tests + all acceptance checks passed in both arms |
+
+The agent in the treatment arm reported zero confusion and issued zero extra corrective `git` commands due to compression.
+
+---
+
+## Safety Guarantees (What Is Never Altered)
+
+- **Non-zero exit codes:** Whenever real `git` fails (exit code != 0), `stdout`, `stderr`, and exit status pass through byte-for-byte unchanged. CRLF warning collapsing runs **only** on exit `0`.
+- **Machine-readable & file-output flags:** `--porcelain`, `-z`, `--raw`, `--stat`, `--numstat`, `--shortstat`, `--name-only`, `--name-status`, `--format` / `--pretty`, `--output=`, and similar plumbing/formatting flags pass through byte-identical.
+- **Explicit context & patch flags:** Explicit `-U<N>`, `--unified=<N>`, and `-W` are never overridden. `--patch`, `--binary`, and `--full-index` produce valid `git apply` unified output (notes go to `stderr`).
+- **Explicitly requested paths:** `git diff -- <file>` and `git diff <file>` (including from subdirectories or with `-C <dir>`) are never filtered by `ignore_patterns` and never truncated by line budgets.
+- **Merge-conflict diffs:** Combined conflict diffs (`diff --cc`) pass through raw.
+- **Nested repositories:** Config discovery stops at any nested `.git` directory or file, so submodules and nested repos inside a HasuGit root are never hijacked.
+- **Non-destructive rollback & promote:** `hgit rollback` creates a safety ref (`refs/hasugit/backups/<ts>`) before resetting. `hgit promote --squash` keeps the prior shadow history under `refs/hasugit/pre-promote/<ts>`, preserves `metrics.jsonl`, and restores the real `.git` index if the commit fails.
+- **Zero-overhead Unix passthrough:** On Linux and macOS, passthrough invocations replace the shim process via `execve`, preserving TTY behavior, exit codes, and signals identically to calling real `git` directly.
+
+---
+
+## Honest Tradeoffs & Limitations
+
+- **Token counts are a heuristic:** `hgit stats` uses a deterministic, dependency-free lexical estimator, not a model-specific BPE tokenizer (`tiktoken`, Claude, Gemini). Trust the relative raw-vs-delivered percentage, not the absolute count as an invoice figure.
+- **Humans see compact output too:** Inside an initialized directory, interactive terminal runs of `git status` / `git diff` / `git log` use the same compressed format as agents. Bypass with `git --real ...`, `HASUGIT_OFF=1`, or `hgit off`.
+- **Buffered output for compressed subcommands:** Compressed subcommands (`status`, `diff`, `show`, `log`, `commit`) buffer output in memory before writing, so streaming and interactive pagers only apply on passthrough commands and inactive folders.
+- **Shared working tree in `shadow` mode:** `.hasu-git/` isolates Git metadata and history, not a second copy of your files on disk. `hgit rollback` (or `git reset --hard`) modifies files in your working tree — which is why `hgit rollback` always snapshots uncommitted state into `refs/hasugit/backups/<ts>` first.
+- **Windows `PATH` ordering:** Windows composes effective `PATH` as `Machine PATH + User PATH`, and Git for Windows installs into Machine `PATH`. Placing a shim in User `PATH` will never shadow `git.exe`. `scripts/install.ps1` solves this without admin rights by prepending the shim in your PowerShell `CurrentUserAllHosts` profile (`profile.ps1`). New PowerShell tabs pick it up automatically, but `cmd.exe`, Git Bash, and tools invoked with `powershell -NoProfile` do not load `profile.ps1` (either launch your agent from a PowerShell tab so it inherits `PATH`, or prepend `%LOCALAPPDATA%\HasuGit\shim` manually).
+- **WSL boundary:** The Windows `git.exe` shim does not apply inside WSL, and the Linux shim does not apply in Windows PowerShell/`cmd.exe`. Install both if you work across both sides.
+
+---
+
+## Uninstall
+
+**Windows (PowerShell):**
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Uninstall
+```
+
+**Linux / WSL / macOS:**
+```bash
+./scripts/install.sh --uninstall
+```
+
+Uninstall removes the installed `hgit` binary, the `git` shim, the User `PATH` entry (Windows), and the `# >>> hasugit >>>` profile/rc blocks. Per-project `.hasugit.json` and `.hasu-git/` directories are intentionally left untouched so no shadow history is silently deleted; remove them manually in any project you are done with.
+
+---
+
+## FAQ
+
+### Why Go and not Rust?
+
+- **Negligible overhead:** The shim adds ~1–3 ms of startup latency, which is noise next to `git`'s own process startup and filesystem I/O (and on Unix, passthrough calls `execve` immediately).
+- **Trivial cross-compilation:** `CGO_ENABLED=0` produces static binaries for Windows, Linux (`amd64`/`arm64`), and macOS (`amd64`/`arm64`) from a single machine with no cross-linkers or SDK setup.
+- **Stdlib-only auditability:** `go.mod` has zero external dependencies. A `git` shim sits in front of every repo you touch; keeping the whole codebase small, plain Go stdlib makes it quick to audit from top to bottom.
+
+---
+
+## Building from Source & Contributing
+
+Requires Go 1.22+.
+
+```bash
+go test -count=1 ./...
+go vet ./...
+
+# Single-host build:
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o hgit ./cmd/hgit
+```
+
+On Windows, `scripts/build.ps1` cross-compiles all release targets in one step:
+
+- `bin/hgit.exe` and `bin/shim/git.exe`
+- `dist/linux-amd64/hgit` and `dist/linux-arm64/hgit`
+- `dist/darwin-arm64/hgit` and `dist/darwin-amd64/hgit`
+
+Contributions are welcome. Please keep the binary standard-library-only, maintain zero network calls and zero telemetry, and include unit + real-`git` integration tests for new flags or edge cases.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
+
+---
+
+<details>
+<summary>Meet Hasu (mascot concept sheet)</summary>
+<p align="center">
+  <img src="assets/hasu-concept.jpg" alt="Hasu mascot concept sheet" width="760">
+</p>
+</details>

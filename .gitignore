@@ -1,0 +1,7 @@
+﻿bin/
+dist/
+assets-raw/
+.hasu-git/
+.hasugit.json
+.shadow-git/
+.shadowgit.json
