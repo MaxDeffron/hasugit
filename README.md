@@ -47,6 +47,7 @@ hgit shim env
 ```powershell
 # 1. Build (if Go is installed) or use bin\hgit.exe, install hgit + shim, and wire PowerShell profiles
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+# (If Windows ExecutionPolicy is Restricted/AllSigned, opt in with -AllowLocalScripts so profile.ps1 can load)
 
 # 2. Open a NEW PowerShell tab, cd into a project, and opt in
 hgit init

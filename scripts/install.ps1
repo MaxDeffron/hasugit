@@ -24,11 +24,20 @@
 .PARAMETER NoProfile
     Do not modify any PowerShell profile. You must then put the shim dir in front of PATH yourself.
 
+.PARAMETER AllowLocalScripts
+    Explicitly opt in to running `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` when the
+    persistent PowerShell policy is Restricted or AllSigned (required for profile.ps1 to load).
+
+.PARAMETER ForceProfile
+    Write profile.ps1 even if the persistent ExecutionPolicy would block unsigned profiles.
+
 .PARAMETER InstallRoot
     Install location. Defaults to %LOCALAPPDATA%\HasuGit.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -AllowLocalScripts
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Uninstall
 #>
@@ -36,6 +45,8 @@
 param(
     [switch]$Uninstall,
     [switch]$NoProfile,
+    [switch]$AllowLocalScripts,
+    [switch]$ForceProfile,
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'HasuGit')
 )
 
@@ -130,9 +141,30 @@ function Uninstall-ProfileBlock([string]$profilePath) {
     $existing = [System.IO.File]::ReadAllText($profilePath)
     $clean = Remove-HasuBlock $existing
     if ($clean -ne $existing) {
-        Write-TextFile $profilePath $clean
-        Write-Note "profile block removed: $profilePath"
+        if ([string]::IsNullOrWhiteSpace($clean)) {
+            Remove-Item -LiteralPath $profilePath -Force
+            Write-Note "removed empty profile: $profilePath"
+        } else {
+            Write-TextFile $profilePath $clean
+            Write-Note "profile block removed: $profilePath"
+        }
     }
+}
+
+function Get-PersistentExecutionPolicy {
+    # Inspect persistent scopes in PowerShell precedence order, deliberately ignoring Process
+    # (which is typically 'Bypass' because this installer is invoked with -ExecutionPolicy Bypass).
+    $map = @{}
+    foreach ($entry in (Get-ExecutionPolicy -List)) {
+        $map[$entry.Scope.ToString()] = $entry.ExecutionPolicy.ToString()
+    }
+    foreach ($scope in @('MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine')) {
+        if ($map.ContainsKey($scope) -and $map[$scope] -ne 'Undefined') {
+            return @{ Policy = $map[$scope]; Scope = $scope; LockedByGPO = ($scope -eq 'MachinePolicy' -or $scope -eq 'UserPolicy') }
+        }
+    }
+    # Windows PowerShell 5.1 defaults to Restricted when all scopes are Undefined.
+    return @{ Policy = 'Restricted'; Scope = 'Default'; LockedByGPO = $false }
 }
 
 # --- User PATH handling (raw registry value, preserves %VAR% references) ---------------------
@@ -331,14 +363,33 @@ if ($NoProfile) {
     Write-Note "To activate the shim, put this first in PATH yourself:"
     Write-Note "  `$env:PATH = '$ShimDir;' + `$env:PATH"
 } else {
-    Write-Step "Adding shim block to PowerShell profile(s)"
-    foreach ($p in (Get-ProfileTargets)) { Install-ProfileBlock $p }
+    $ep = Get-PersistentExecutionPolicy
+    $blocksUnsigned = ($ep.Policy -eq 'Restricted' -or $ep.Policy -eq 'AllSigned')
 
-    $policy = Get-ExecutionPolicy
-    if ($policy -eq 'Restricted' -or $policy -eq 'AllSigned') {
-        Write-Warn2 "PowerShell execution policy is '$policy', so profile.ps1 will NOT run and the shim will not be activated."
-        Write-Note "Allow local profile scripts for your user only with:"
-        Write-Note "  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned"
+    if ($blocksUnsigned -and $AllowLocalScripts -and -not $ep.LockedByGPO) {
+        Write-Step "Setting CurrentUser ExecutionPolicy to RemoteSigned (-AllowLocalScripts)"
+        Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+        $ep = Get-PersistentExecutionPolicy
+        $blocksUnsigned = ($ep.Policy -eq 'Restricted' -or $ep.Policy -eq 'AllSigned')
+    }
+
+    if ($blocksUnsigned -and -not $ForceProfile) {
+        Write-Step "Skipping PowerShell profile to avoid startup errors"
+        Write-Warn2 "Persistent PowerShell execution policy is '$($ep.Policy)' (from $($ep.Scope))."
+        Write-Note "Writing an unsigned profile.ps1 would print a SecurityError on every new PowerShell tab."
+        if ($ep.LockedByGPO) {
+            Write-Note "Policy is enforced by Group Policy ($($ep.Scope)). Activate the shim per-session or in your agent rules:"
+            Write-Note "  `$env:PATH = '$ShimDir;' + `$env:PATH"
+        } else {
+            Write-Note "To enable automatic shim loading in PowerShell, run either:"
+            Write-Note "  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned"
+            Write-Note "  powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1"
+            Write-Note "Or in one step (explicit opt-in):"
+            Write-Note "  powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -AllowLocalScripts"
+        }
+    } else {
+        Write-Step "Adding shim block to PowerShell profile(s)"
+        foreach ($p in (Get-ProfileTargets)) { Install-ProfileBlock $p }
     }
 }
 
