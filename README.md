@@ -26,7 +26,7 @@ AI coding agents run `git status`, `git diff`, `git log`, `git show`, and `git c
 
 HasuGit combines three pieces in one multi-call binary (invoked as `git` it acts as the shim; invoked as `hgit` it is the management CLI):
 
-1. **Shadow Sandbox (`shadow` mode):** Creates an isolated `.hasu-git/` repository seeded from your real `.git` history (or initialized cleanly in a brand-new folder without `.git`). Agent commits, branches, and rollbacks stay in `.hasu-git/`, `git push` is blocked by default, and your real `.git` stays untouched.
+1. **Shadow Sandbox (`shadow` mode):** Creates an isolated `.hasu-git/` repository seeded from your real `.git` history (or initialized cleanly in a brand-new folder without `.git`). Commits and branches use the shadow history. Both repositories share files on disk, so a rollback changes the working tree. The shim blocks `git push` by default.
 2. **Transparent Token-Saving Shim:** Intercepts verbose human output on `status`, `diff`, `show`, `log`, and `commit` without changing agent prompts, hooks, or MCP config. Directories without `.hasugit.json` (or with `"enabled": false`) pass straight through to real `git`.
 3. **Squash Promote (`hgit promote`):** Preview working-tree changes against your real `.git`, then land the final result as one clean commit with `hgit promote --squash -m "..."` while re-syncing `.hasu-git/` to the new real `HEAD`.
 
@@ -34,10 +34,12 @@ HasuGit combines three pieces in one multi-call binary (invoked as `git` it acts
 
 ## 30-Second Quickstart
 
+> **Version note:** The safety checks described below are on `main`. The v0.2.0 release predates them. Build from this checkout or use `@main` to get the fixes.
+
 ### Install via Go (any OS, Go 1.22+)
 
 ```bash
-go install github.com/MaxDeffron/hasugit/cmd/hgit@latest
+go install github.com/MaxDeffron/hasugit/cmd/hgit@main
 hgit shim install
 hgit shim env
 ```
@@ -65,23 +67,20 @@ hgit init
 git status
 ```
 
-### Everyday loop
+### Review and promote
+
+After the agent has committed its work in shadow mode, review both the shadow status and the changes that real Git sees.
 
 ```bash
-# Let your agent run normal git commands (status, diff, log, show, add, commit)
-hgit cp "before refactor"                 # explicit shadow checkpoint
-hgit rollback HEAD~1                      # roll back safely (saves refs/hasugit/backups/<ts> first)
-hgit stats                                # inspect local raw vs. delivered token estimates
-
-# Ready to ship into real .git:
-hgit promote                              # preview real `status --short` + `diff --stat`
-hgit promote --squash -m "feat: add csv"  # one clean commit in real .git + re-sync shadow repo
-
-# Escape hatches anytime:
-git --real status                         # single-command bypass
-HASUGIT_OFF=1 git diff                    # env bypass
-hgit off                                  # disable in this project directory
+git status
+hgit promote
+hgit promote --squash --dry-run
+hgit promote --squash -m "feat: add csv"
 ```
+
+By default, the shadow working tree must be clean and the proposed commit must match the shadow HEAD tree. If a personal draft is present, promotion stops. Keep unrelated work separate. For an intentional squash of **everything real Git would stage with `git add -A`**, review `hgit promote` and use `--include-worktree` with both the dry run and the final command. Either index having staged changes blocks both modes.
+
+Use `git --real status` to inspect real Git directly. Use `hgit stats` for local estimates or `hgit off` to disable the shim in this directory.
 
 ---
 
@@ -189,7 +188,7 @@ Need a `git apply`-compatible patch? Set `"diff_format": "unified"` in `.hasugit
 | `hgit checkpoint [msg]` / `hgit cp [msg]` | Snapshot current working tree into `.hasu-git/` (`shadow` mode only). |
 | `hgit rollback [ref]` | Reset working tree to a shadow ref (default `HEAD`). Always saves a safety backup ref `refs/hasugit/backups/<ts>` first (`shadow` mode only). |
 | `hgit promote` | Preview working-tree changes against real `.git` (`status --short` + `diff --stat`) and print the squash command. |
-| `hgit promote --squash -m "<msg>"` | Stage and commit all working-tree changes into real `.git` as one clean commit, then re-sync `.hasu-git/` to the new real `HEAD`. Preserves old shadow history under `refs/hasugit/pre-promote/<ts>`, keeps `metrics.jsonl`, and restores the real index if the commit fails. |
+| `hgit promote --squash -m "<msg>" [--dry-run] [--include-worktree]` | Commit the clean shadow tree to real Git, then archive the old shadow HEAD and sync to the new commit. `--include-worktree` also includes unstaged changes and non-ignored untracked files. |
 | `hgit stats [--json] [--reset]` | Display or reset local metrics from `.hasu-git/metrics.jsonl`. |
 | `hgit shim install [--dir <path>]` | Copy the `hgit` binary into `<path>` as `git` (`git.exe` on Windows). |
 | `hgit shim env [--dir <path>]` | Print shell commands to prepend the shim directory to `PATH`. |
@@ -281,7 +280,9 @@ The agent in the treatment arm reported zero confusion and issued zero extra cor
 - **Explicitly requested paths:** `git diff -- <file>` and `git diff <file>` (including from subdirectories or with `-C <dir>`) are never filtered by `ignore_patterns` and never truncated by line budgets.
 - **Merge-conflict diffs:** Combined conflict diffs (`diff --cc`) pass through raw.
 - **Nested repositories:** Config discovery stops at any nested `.git` directory or file, so submodules and nested repos inside a HasuGit root are never hijacked.
-- **Non-destructive rollback & promote:** `hgit rollback` creates a safety ref (`refs/hasugit/backups/<ts>`) before resetting. `hgit promote --squash` keeps the prior shadow history under `refs/hasugit/pre-promote/<ts>`, preserves `metrics.jsonl`, and restores the real `.git` index if the commit fails.
+- **Rollback:** `hgit rollback` stops if it cannot create a backup under `refs/hasugit/backups/`. Inspect a saved file with `git show <backup-ref>:path`. When the staged tree differed from HEAD, `git show <backup-ref>^2:path` reads the staged version.
+- **Promotion:** A rejected commit hook leaves the original real index intact. Shadow sync archives the previous HEAD under `refs/hasugit/pre-promote/` and preserves metrics. If sync fails after the real commit succeeds, check `git --real log -1` before retrying.
+- **Repository selection:** An invalid configuration or missing shadow repository stops ordinary shadow commands. Inspect the project before reinitializing. Management commands such as `rollback` and `promote` reject inherited repository overrides including `GIT_INDEX_FILE` and `GIT_DIR`.
 - **Zero-overhead Unix passthrough:** On Linux and macOS, passthrough invocations replace the shim process via `execve`, preserving TTY behavior, exit codes, and signals identically to calling real `git` directly.
 
 ---
@@ -291,7 +292,7 @@ The agent in the treatment arm reported zero confusion and issued zero extra cor
 - **Token counts are a heuristic:** `hgit stats` uses a deterministic, dependency-free lexical estimator, not a model-specific BPE tokenizer (`tiktoken`, Claude, Gemini). Trust the relative raw-vs-delivered percentage, not the absolute count as an invoice figure.
 - **Humans see compact output too:** Inside an initialized directory, interactive terminal runs of `git status` / `git diff` / `git log` use the same compressed format as agents. Bypass with `git --real ...`, `HASUGIT_OFF=1`, or `hgit off`.
 - **Buffered output for compressed subcommands:** Compressed subcommands (`status`, `diff`, `show`, `log`, `commit`) buffer output in memory before writing, so streaming and interactive pagers only apply on passthrough commands and inactive folders.
-- **Shared working tree in `shadow` mode:** `.hasu-git/` isolates Git metadata and history, not a second copy of your files on disk. `hgit rollback` (or `git reset --hard`) modifies files in your working tree — which is why `hgit rollback` always snapshots uncommitted state into `refs/hasugit/backups/<ts>` first.
+- **Shared working tree in `shadow` mode:** `.hasu-git/` isolates Git metadata and history, not a second copy of your files on disk. `hgit rollback` (or `git reset --hard`) modifies files in your working tree — only `hgit rollback` creates a HasuGit backup first. Ignored, untracked files are outside the snapshot.
 - **Windows `PATH` ordering:** Windows composes effective `PATH` as `Machine PATH + User PATH`, and Git for Windows installs into Machine `PATH`. Placing a shim in User `PATH` will never shadow `git.exe`. `scripts/install.ps1` solves this without admin rights by prepending the shim in your PowerShell `CurrentUserAllHosts` profile (`profile.ps1`). New PowerShell tabs pick it up automatically, but `cmd.exe`, Git Bash, and tools invoked with `powershell -NoProfile` do not load `profile.ps1` (either launch your agent from a PowerShell tab so it inherits `PATH`, or prepend `%LOCALAPPDATA%\HasuGit\shim` manually).
 - **WSL boundary:** The Windows `git.exe` shim does not apply inside WSL, and the Linux shim does not apply in Windows PowerShell/`cmd.exe`. Install both if you work across both sides.
 

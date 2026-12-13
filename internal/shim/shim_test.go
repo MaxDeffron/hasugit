@@ -218,7 +218,7 @@ func TestPromotePreviewSquashAndFailureRecovery(t *testing.T) {
 		t.Fatalf("hgit init failed: %s", out)
 	}
 
-	// Make 2 shadow commits + 1 uncommitted change + 1 deleted file + 1 new file
+	// Make a shadow commit, then edit, delete and create files in the worktree.
 	_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("v2\n"), 0o644)
 	runCmd(t, repo, shimEnv, gitShim, "add", "-A")
 	runCmd(t, repo, shimEnv, gitShim, "commit", "-m", "wip 1")
@@ -236,7 +236,7 @@ func TestPromotePreviewSquashAndFailureRecovery(t *testing.T) {
 
 	// 1. Preview promote (without --squash)
 	prevOut, prevCode := runCmd(t, repo, shimEnv, hgitBin, "promote")
-	if prevCode != 0 || !strings.Contains(prevOut, "a.txt") || !strings.Contains(prevOut, "hgit promote --squash") {
+	if prevCode != 0 || !strings.Contains(prevOut, "a.txt") || !strings.Contains(prevOut, "hgit promote --squash") || strings.Contains(prevOut, "add -A") {
 		t.Fatalf("unexpected promote preview (code=%d):\n%s", prevCode, prevOut)
 	}
 
@@ -245,8 +245,11 @@ func TestPromotePreviewSquashAndFailureRecovery(t *testing.T) {
 		t.Fatalf("expected promote --squash without -m to fail")
 	}
 
-	// 3. Dry-run does not mutate real .git
-	dryOut, dryCode := runCmd(t, repo, shimEnv, hgitBin, "promote", "--squash", "--dry-run", "-m", "dry")
+	// 3. Including uncommitted files requires an explicit opt-in, even for a dry-run.
+	if out, code := runCmd(t, repo, shimEnv, hgitBin, "promote", "--squash", "--dry-run"); code == 0 || !strings.Contains(out, "--include-worktree") {
+		t.Fatalf("expected dirty shadow refusal, got code=%d out=%s", code, out)
+	}
+	dryOut, dryCode := runCmd(t, repo, shimEnv, hgitBin, "promote", "--squash", "--include-worktree", "--dry-run", "-m", "dry")
 	if dryCode != 0 || !strings.Contains(dryOut, "[dry-run]") {
 		t.Fatalf("unexpected dry-run output (code=%d):\n%s", dryCode, dryOut)
 	}
@@ -256,7 +259,7 @@ func TestPromotePreviewSquashAndFailureRecovery(t *testing.T) {
 	}
 
 	// 4. Real squash promote!
-	sqOut, sqCode := runCmd(t, repo, shimEnv, hgitBin, "promote", "--squash", "-m", "feat: clean squashed feature")
+	sqOut, sqCode := runCmd(t, repo, shimEnv, hgitBin, "promote", "--squash", "--include-worktree", "-m", "feat: clean squashed feature")
 	if sqCode != 0 || !strings.Contains(sqOut, "Promoted working tree") || !strings.Contains(sqOut, "metrics.jsonl preserved") {
 		t.Fatalf("promote --squash failed (code=%d):\n%s", sqCode, sqOut)
 	}
@@ -308,9 +311,9 @@ func TestPromotePreviewSquashAndFailureRecovery(t *testing.T) {
 	hookDir := filepath.Join(repo, ".git", "hooks")
 	_ = os.MkdirAll(hookDir, 0o755)
 	_ = os.WriteFile(filepath.Join(hookDir, "pre-commit"), []byte("#!/bin/sh\necho 'hook blocked' >&2\nexit 1\n"), 0o755)
-	failOut, failCode := runCmd(t, repo, shimEnv, hgitBin, "promote", "--squash", "-m", "should fail")
-	if failCode == 0 || !strings.Contains(failOut, "restored real .git index") {
-		t.Fatalf("expected failed pre-commit hook to restore index, got code=%d out=%s", failCode, failOut)
+	failOut, failCode := runCmd(t, repo, shimEnv, hgitBin, "promote", "--squash", "--include-worktree", "-m", "should fail")
+	if failCode == 0 || !strings.Contains(failOut, "hook blocked") || !strings.Contains(failOut, "index is unchanged") {
+		t.Fatalf("expected failed pre-commit hook to leave index intact, got code=%d out=%s", failCode, failOut)
 	}
 	// Real staged diff should be empty (index restored to clean state!)
 	cachedDiff, _ := runCmd(t, repo, nil, realGit, "diff", "--cached", "--name-only")
@@ -485,6 +488,9 @@ func TestSpacesSubdirsMinusCWorktreeAndErrors(t *testing.T) {
 	}
 	// Edit inside worktree and promote --squash!
 	_ = os.WriteFile(filepath.Join(wtDir, "wt-file.txt"), []byte("hello worktree\n"), 0o644)
+	if out, code := runCmd(t, wtDir, shimEnv, hgitBin, "cp", "worktree change"); code != 0 {
+		t.Fatalf("worktree checkpoint failed: %s", out)
+	}
 	if out, code := runCmd(t, wtDir, shimEnv, hgitBin, "promote", "--squash", "-m", "feat: worktree promote"); code != 0 {
 		t.Fatalf("worktree promote --squash failed (code=%d):\n%s", code, out)
 	}

@@ -26,6 +26,12 @@ func CompressStatus(raw string) string {
 		if line == "" {
 			continue
 		}
+		// Git indents paths with a tab. A filename can itself look exactly
+		// like a section header, a branch banner, or a clean-tree message.
+		if section == "untracked" && strings.HasPrefix(rawLine, "\t") {
+			untracked = append(untracked, strings.TrimPrefix(rawLine, "\t"))
+			continue
+		}
 		// Skip git tutorial hints
 		if strings.HasPrefix(line, "(use \"git ") ||
 			strings.HasPrefix(line, "no changes added to commit") ||
@@ -74,23 +80,8 @@ func CompressStatus(raw string) string {
 		case line == "Unmerged paths:":
 			section = "unmerged"
 			continue
-		case strings.HasPrefix(line, "nothing to commit"):
-			var b strings.Builder
-			if branch != "" {
-				if noCommits {
-					fmt.Fprintf(&b, "branch: %s (no commits yet)\n", branch)
-				} else {
-					fmt.Fprintf(&b, "branch: %s\n", branch)
-				}
-			}
-			for _, s := range syncLines {
-				fmt.Fprintf(&b, "sync: %s\n", s)
-			}
-			for _, st := range stateBanners {
-				fmt.Fprintf(&b, "state: %s\n", st)
-			}
-			b.WriteString("clean\n")
-			return b.String()
+		case strings.HasPrefix(rawLine, "nothing to commit"):
+			continue
 		}
 
 		switch section {

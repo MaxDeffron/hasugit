@@ -52,6 +52,18 @@ Untracked files:
 	}
 }
 
+func TestStatusFilenamesAreNotBanners(t *testing.T) {
+	raw := "On branch main\nChanges not staged for commit:\n\tmodified:   data\n\nUntracked files:\n" +
+		"\tnothing to commit today\n\tOn branch other\n\tChanges to be committed:\n\nno changes added to commit\n"
+	want := "branch: main\nmodified(1): M data\nuntracked(3): nothing to commit today, On branch other, Changes to be committed:\n"
+	if got := CompressStatus(raw); got != want {
+		t.Fatalf("wrong status:\n%s\nwant:\n%s", got, want)
+	}
+	if got := CompressStatus("On branch main\n\nnothing to commit, working tree clean\n"); got != "branch: main\nclean\n" {
+		t.Fatalf("wrong clean status: %q", got)
+	}
+}
+
 func TestCompressDiffFiltersLockfileAndTightensContext(t *testing.T) {
 	raw := `diff --git a/package-lock.json b/package-lock.json
 index 1111111..2222222 100644

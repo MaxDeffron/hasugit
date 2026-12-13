@@ -13,6 +13,7 @@ import (
 func cmdPromote(args []string) int {
 	squash := false
 	dryRun := false
+	includeWorktree := false
 	var messages []string
 
 	for i := 0; i < len(args); i++ {
@@ -23,6 +24,8 @@ func cmdPromote(args []string) int {
 			return 0
 		case a == "--squash":
 			squash = true
+		case a == "--include-worktree":
+			includeWorktree = true
 		case a == "--dry-run":
 			dryRun = true
 		case a == "-m" || a == "--message":
@@ -70,9 +73,14 @@ func cmdPromote(args []string) int {
 		return 1
 	}
 
-	// Always ensure HasuGit metadata is excluded from the real repository.
-	_ = ensureGitExclude(realCommonDir, config.ExcludeEntries())
-
+	if includeWorktree && !squash {
+		fmt.Fprintln(os.Stderr, "hgit promote: --include-worktree requires --squash")
+		return 1
+	}
+	if err := ensureGitExclude(realCommonDir, config.ExcludeEntries()); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote: cannot exclude HasuGit metadata: %v\n", err)
+		return 1
+	}
 	if !squash {
 		return previewPromote(realGit, rootDir, found && cfg.Mode == config.ModeShadow)
 	}
@@ -93,7 +101,43 @@ func cmdPromote(args []string) int {
 		return 1
 	}
 
-	porcelain, err := realgit.Output(realGit, rootDir, "status", "--porcelain")
+	shadowDir := config.ShadowGitDir(rootDir)
+	if !config.IsShadowRepo(shadowDir) {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: missing or invalid shadow repository %s\n", shadowDir)
+		return 1
+	}
+	if op := activeRealGitOperation(shadowDir); op != "" {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: shadow repo has a %s in progress. Resolve it first.\n", op)
+		return 1
+	}
+
+	// Reserve Git's index lock and use it as a private candidate index. The
+	// original index stays intact on every failure, including a rejected hook.
+	indexPath := filepath.Join(realGitDir, "index")
+	lockPath := indexPath + ".lock"
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: cannot lock real index: %v\n", err)
+		return 1
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(lockPath)
+		}
+	}()
+	if err := lock.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
+		return 1
+	}
+
+	expectedTree, err := checkPromoteState(realGit, rootDir, shadowDir, includeWorktree)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
+		return 1
+	}
+
+	porcelain, err := realgit.Output(realGit, rootDir, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
 		return 1
@@ -107,51 +151,73 @@ func cmdPromote(args []string) int {
 		return 1
 	}
 
+	env := []string{"GIT_INDEX_FILE=" + lockPath}
+	if dryRun {
+		// Compute the same tree as a real squash without writing any real objects.
+		objects, err := os.MkdirTemp(realGitDir, "promote-objects-*")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
+			return 1
+		}
+		defer os.RemoveAll(objects)
+		env = append(env, "GIT_OBJECT_DIRECTORY="+objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+filepath.Join(realCommonDir, "objects"))
+	}
+	if err := copyFileAtomic(indexPath, lockPath); err != nil {
+		if os.IsNotExist(err) {
+			// An unborn real repo may have no index yet.
+			err = runGitEnv(realGit, rootDir, env, "read-tree", "--empty").Err()
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hgit promote --squash: prepare real index: %v\n", err)
+			return 1
+		}
+	}
+	if err := runGitEnv(realGit, rootDir, env, "add", "-A").Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: staging failed: %v\n", err)
+		return 1
+	}
+	if !includeWorktree {
+		// The real repository may have different excludes or filters. Check the
+		// exact tree about to be committed, even when shadow status was clean.
+		tree := runGitEnv(realGit, rootDir, env, "write-tree")
+		if err := tree.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
+			return 1
+		}
+		if strings.TrimSpace(tree.Stdout) != expectedTree {
+			fmt.Fprintln(os.Stderr, "hgit promote --squash: real Git would commit a different tree from shadow HEAD. Review 'hgit promote' before using --include-worktree.")
+			return 1
+		}
+	}
 	if dryRun {
 		fmt.Printf("[dry-run] Would squash working-tree changes in %s into one real .git commit:\n", rootDir)
 		printRealDiffPreview(realGit, rootDir)
 		return 0
 	}
 
-	// Snapshot the real .git index so any failure during add/commit leaves the
-	// real repository's index untouched (zero data loss).
-	realIndexPath := filepath.Join(realGitDir, "index")
-	origIndex, idxErr := os.ReadFile(realIndexPath)
-	hadOrigIndex := idxErr == nil
-	restoreIndex := func() {
-		if hadOrigIndex {
-			_ = os.WriteFile(realIndexPath, origIndex, 0o644)
-		} else {
-			_ = os.Remove(realIndexPath)
-		}
-	}
-
-	if res := realgit.Run(realGit, rootDir, "add", "-A"); res.ExitCode != 0 {
-		restoreIndex()
-		fmt.Fprintf(os.Stderr, "hgit promote --squash: staging failed: %s\n", strings.TrimSpace(res.Stderr))
-		return 1
-	}
-
 	commitArgs := []string{"commit"}
 	for _, m := range messages {
 		commitArgs = append(commitArgs, "-m", m)
 	}
-	commitRes := realgit.Run(realGit, rootDir, commitArgs...)
+	commitRes := runGitEnv(realGit, rootDir, env, commitArgs...)
 	if commitRes.ExitCode != 0 {
-		restoreIndex()
 		if commitRes.Stdout != "" {
 			fmt.Fprint(os.Stderr, commitRes.Stdout)
 		}
 		if commitRes.Stderr != "" {
 			fmt.Fprint(os.Stderr, commitRes.Stderr)
 		}
-		fmt.Fprintln(os.Stderr, "hgit promote --squash: real commit failed; restored real .git index without data loss.")
+		fmt.Fprintln(os.Stderr, "hgit promote --squash: real commit failed. The real .git index is unchanged.")
 		return 1
 	}
 
+	committed = true
+	if err := os.Rename(lockPath, indexPath); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit succeeded but index installation failed. Candidate retained at %s: %v\n", lockPath, err)
+		return 1
+	}
 	newShortHead, _ := realgit.Output(realGit, rootDir, "rev-parse", "--short", "HEAD")
 
-	shadowDir := config.ShadowGitDir(rootDir)
 	backupRef, syncErr := syncShadowToRealHead(realGit, rootDir, shadowDir)
 	if syncErr != nil {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit %s succeeded, but failed to sync %s: %v\n",
@@ -170,8 +236,36 @@ func cmdPromote(args []string) int {
 	return 0
 }
 
+// checkPromoteState rejects staged-only data that a squash or shadow sync
+// could overwrite. Explicit worktree promotion only opts into unstaged files.
+func checkPromoteState(realGit, rootDir, shadowDir string, includeWorktree bool) (string, error) {
+	for _, repo := range []struct{ name, dir string }{
+		{"real .git", filepath.Join(rootDir, ".git")},
+		{"shadow", shadowDir},
+	} {
+		diff := realgit.Run(realGit, rootDir, "--git-dir="+repo.dir, "--work-tree="+rootDir, "diff", "--cached", "--quiet", "--ignore-submodules=none", "--")
+		if diff.ExitCode == 1 {
+			return "", fmt.Errorf("%s index has staged changes. Commit or unstage them first", repo.name)
+		}
+		if err := diff.Err(); err != nil {
+			return "", err
+		}
+	}
+	if includeWorktree {
+		return "", nil
+	}
+	status, err := realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "--work-tree="+rootDir, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return "", err
+	}
+	if status != "" {
+		return "", fmt.Errorf("shadow working tree has uncommitted changes. Commit selected files in shadow first, or review 'hgit promote' before using --include-worktree")
+	}
+	return realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "rev-parse", "--verify", "HEAD^{tree}")
+}
+
 func previewPromote(realGit, rootDir string, isShadow bool) int {
-	porcelain, err := realgit.Output(realGit, rootDir, "status", "--porcelain")
+	porcelain, err := realgit.Output(realGit, rootDir, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hgit promote: %v\n", err)
 		return 1
@@ -184,17 +278,16 @@ func previewPromote(realGit, rootDir string, isShadow bool) int {
 	fmt.Printf("Real git changes in %s:\n", rootDir)
 	printRealDiffPreview(realGit, rootDir)
 
-	fmt.Println("\nTo commit into your real repository:")
 	if isShadow {
+		fmt.Println("\nAfter reviewing the changes, promote a clean shadow commit with:")
 		fmt.Println("  hgit promote --squash -m \"feat: ...\"")
-		fmt.Println("  # or manually:")
+		fmt.Println("Both indexes must be free of staged changes. Use --dry-run to check first.")
 	}
-	fmt.Println("  git --real add -A && git --real commit -m \"feat: ...\"")
 	return 0
 }
 
 func printRealDiffPreview(realGit, rootDir string) {
-	st := realgit.Run(realGit, rootDir, "status", "--short")
+	st := realgit.Run(realGit, rootDir, "status", "--short", "--untracked-files=all")
 	if st.Stdout != "" {
 		fmt.Print(st.Stdout)
 	}
@@ -246,9 +339,9 @@ func printPromoteHelp() {
 	fmt.Print(`Usage:
   hgit promote
       Preview working-tree changes against the real .git repository.
-  hgit promote --squash -m "<message>" [--dry-run]
-      Stage and squash-commit all working-tree changes into real .git as one
-      clean commit, then sync .hasu-git to match the new real HEAD (preserving
-      .hasu-git/metrics.jsonl and archiving prior shadow history).
+  hgit promote --squash -m "<message>" [--dry-run] [--include-worktree]
+      Commit the clean shadow HEAD tree into real .git and sync .hasu-git.
+      --include-worktree opts into all changes picked up by real git add -A,
+      including untracked files. Both indexes must be free of staged changes.
 `)
 }

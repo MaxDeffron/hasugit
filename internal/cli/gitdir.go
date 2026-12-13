@@ -66,11 +66,6 @@ func resolveRealGitDirs(rootDir string) (gitDir, commonDir string, ok bool) {
 	return gitDir, commonDir, true
 }
 
-func isGitDir(dir string) bool {
-	info, err := os.Stat(filepath.Join(dir, "HEAD"))
-	return err == nil && !info.IsDir()
-}
-
 func ensureGitExclude(commonGitDir string, entries []string) error {
 	info, err := os.Stat(commonGitDir)
 	if err != nil || !info.IsDir() {
@@ -126,30 +121,41 @@ func shadowExcludeEntries() []string {
 // Preserves any existing `metrics.jsonl` if `.hasu-git/` existed previously in
 // `compress-only` or `passthrough-log` mode.
 func initShadowRepo(realGit, rootDir, shadowDir string, seedFromRealGit bool) error {
-	if isGitDir(shadowDir) {
+	if config.IsShadowRepo(shadowDir) {
 		return ensureGitExclude(shadowDir, shadowExcludeEntries())
 	}
 
-	// Preserve existing metrics.jsonl if switching from compress-only/passthrough-log.
-	var savedMetrics []byte
-	hadMetrics := false
-	metricsFile := metrics.MetricsPath(shadowDir)
-	if data, err := os.ReadFile(metricsFile); err == nil {
-		savedMetrics = data
-		hadMetrics = true
+	// Only an empty directory or the metrics file from a logging mode may
+	// precede initialization. Never replace a damaged repo or unrelated data.
+	info, err := os.Lstat(shadowDir)
+	exists := err == nil
+	hasMetrics := false
+	if exists {
+		if !info.IsDir() {
+			return fmt.Errorf("refusing to replace %s: expected a directory", shadowDir)
+		}
+		entries, err := os.ReadDir(shadowDir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.Name() != metrics.MetricsFileName || !entry.Type().IsRegular() {
+				return fmt.Errorf("refusing to replace %s: unexpected entry %q", shadowDir, entry.Name())
+			}
+			hasMetrics = true
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 
-	tmpDir, err := os.MkdirTemp(rootDir, ".hasu-git-init-*")
+	staging, err := os.MkdirTemp(rootDir, ".hasu-git-init-*")
 	if err != nil {
 		return err
 	}
-	// Remove empty temp dir so `git clone --bare` can create it cleanly.
-	_ = os.RemoveAll(tmpDir)
-	defer func() {
-		if tmpDir != "" {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
+	tmpDir := filepath.Join(staging, "new")
+	previous := filepath.Join(staging, "previous")
+	defer os.Remove(staging) // only if empty, never recursively remove previous data
+	defer os.RemoveAll(tmpDir)
 
 	seeded := false
 	if seedFromRealGit {
@@ -170,26 +176,29 @@ func initShadowRepo(realGit, rootDir, shadowDir string, seedFromRealGit bool) er
 		}
 	}
 
-	if hadMetrics {
-		_ = os.WriteFile(metrics.MetricsPath(tmpDir), savedMetrics, 0o644)
-	}
-
-	// If an empty/metrics-only shadowDir existed previously, remove it before rename.
-	if _, err := os.Stat(shadowDir); err == nil {
-		if err := os.RemoveAll(shadowDir); err != nil {
-			return fmt.Errorf("failed to replace non-repo %s: %w", shadowDir, err)
+	if exists {
+		if err := os.Rename(shadowDir, previous); err != nil {
+			return err
 		}
 	}
-
 	if err := os.Rename(tmpDir, shadowDir); err != nil {
-		// Restore metrics if rename failed.
-		if hadMetrics {
-			_ = os.MkdirAll(shadowDir, 0o755)
-			_ = os.WriteFile(metricsFile, savedMetrics, 0o644)
+		if exists {
+			if restoreErr := os.Rename(previous, shadowDir); restoreErr != nil {
+				return fmt.Errorf("%w (previous data retained at %s: %v)", err, previous, restoreErr)
+			}
 		}
 		return err
 	}
-	tmpDir = "" // moved into place; skip deferred cleanup
+	if hasMetrics {
+		if err := os.Rename(metrics.MetricsPath(previous), metrics.MetricsPath(shadowDir)); err != nil {
+			return fmt.Errorf("previous metrics retained at %s: %w", previous, err)
+		}
+	}
+	if exists {
+		if err := os.Remove(previous); err != nil {
+			return fmt.Errorf("previous data retained at %s: %w", previous, err)
+		}
+	}
 
 	// Create baseline snapshot AFTER moving tmpDir -> shadowDir so no temporary
 	// init directory exists in rootDir and nothing outside the project is staged.
@@ -250,15 +259,15 @@ func seedShadowFromReal(realGit, rootDir, targetDir string) error {
 // without modifying working-tree files or touching `.hasu-git/metrics.jsonl`.
 // Previous shadow HEAD (if any) is preserved under `refs/hasugit/pre-promote/<ts>`.
 func syncShadowToRealHead(realGit, rootDir, shadowDir string) (backupRef string, err error) {
-	if !isGitDir(shadowDir) {
-		return "", initShadowRepo(realGit, rootDir, shadowDir, true)
+	if !config.IsShadowRepo(shadowDir) {
+		return "", fmt.Errorf("missing or invalid shadow repository %s", shadowDir)
 	}
 
 	// Save previous shadow HEAD before moving the branch pointer.
 	if oldShadowHead, err := realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "rev-parse", "--verify", "HEAD"); err == nil && oldShadowHead != "" {
-		ref := "refs/hasugit/pre-promote/" + time.Now().UTC().Format("20060102-150405")
-		if realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "update-ref", ref, oldShadowHead).ExitCode == 0 {
-			backupRef = ref
+		backupRef, err = createBackupRef(realGit, rootDir, shadowDir, "pre-promote", oldShadowHead)
+		if err != nil {
+			return "", err
 		}
 	}
 
@@ -296,53 +305,67 @@ func syncShadowToRealHead(realGit, rootDir, shadowDir string) (backupRef string,
 	return backupRef, nil
 }
 
-// saveRollbackBackup records a non-destructive snapshot of the current working
-// tree into `refs/hasugit/backups/<ts>` using a temporary index file.
-func saveRollbackBackup(realGit, rootDir, shadowDir string) string {
-	if !isGitDir(shadowDir) {
-		return ""
+// Use create-only updates so even a timestamp collision cannot overwrite a backup.
+func createBackupRef(realGit, rootDir, shadowDir, namespace, commit string) (string, error) {
+	ref := "refs/hasugit/" + namespace + "/" + time.Now().UTC().Format("20060102-150405.000000000")
+	if err := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "update-ref", ref, commit, "").Err(); err != nil {
+		return "", err
 	}
-	st, err := realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "--work-tree="+rootDir, "status", "--porcelain")
-	if err != nil || strings.TrimSpace(st) == "" {
-		return ""
-	}
-	tmpIdx, err := os.CreateTemp(shadowDir, "rollback-idx-*")
+	return ref, nil
+}
+
+// saveRollbackBackup records the worktree and, like git stash, keeps a
+// separate second parent for the index when there are staged changes.
+func saveRollbackBackup(realGit, rootDir, shadowDir string) (string, error) {
+	gitDir := "--git-dir=" + shadowDir
+	head, err := realgit.Output(realGit, rootDir, gitDir, "rev-parse", "--verify", "HEAD")
 	if err != nil {
-		return ""
+		return "", err
 	}
-	tmpIdxPath := tmpIdx.Name()
-	tmpIdx.Close()
-	_ = os.Remove(tmpIdxPath) // git expects non-existent index or valid index
-	defer os.Remove(tmpIdxPath)
+	headTree, err := realgit.Output(realGit, rootDir, gitDir, "rev-parse", head+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	indexTree, err := realgit.Output(realGit, rootDir, gitDir, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("save shadow index: %w", err)
+	}
 
-	runWithIdx := func(args ...string) realgit.Result {
-		// Use exec with GIT_INDEX_FILE override so we never touch the real shadow index.
-		return runGitEnv(realGit, rootDir, []string{"GIT_INDEX_FILE=" + tmpIdxPath}, args...)
+	// Seed the temporary index so add -A also includes tracked, ignored paths.
+	tmp, err := os.MkdirTemp(shadowDir, "rollback-idx-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
+	if err := runGitEnv(realGit, rootDir, env, gitDir, "read-tree", indexTree).Err(); err != nil {
+		return "", err
+	}
+	if err := runGitEnv(realGit, rootDir, env, gitDir, "--work-tree="+rootDir, "add", "-A").Err(); err != nil {
+		return "", err
+	}
+	tree := runGitEnv(realGit, rootDir, env, gitDir, "write-tree")
+	if err := tree.Err(); err != nil {
+		return "", err
+	}
+	workTree := strings.TrimSpace(tree.Stdout)
+	if workTree == headTree && indexTree == headTree {
+		return createBackupRef(realGit, rootDir, shadowDir, "backups", head)
 	}
 
-	if runWithIdx("--git-dir="+shadowDir, "--work-tree="+rootDir, "add", "-A").ExitCode != 0 {
-		return ""
+	args := []string{gitDir, "commit-tree", workTree, "-p", head, "-m", "hasugit: pre-rollback safety backup"}
+	if indexTree != headTree {
+		indexCommit, err := realgit.Output(realGit, rootDir, gitDir, "commit-tree", indexTree, "-p", head, "-m", "hasugit: pre-rollback index")
+		if err != nil {
+			return "", err
+		}
+		args = append(args, "-p", indexCommit)
 	}
-	treeRes := runWithIdx("--git-dir="+shadowDir, "write-tree")
-	if treeRes.ExitCode != 0 {
-		return ""
+	commit, err := realgit.Output(realGit, rootDir, args...)
+	if err != nil {
+		return "", err
 	}
-	tree := strings.TrimSpace(treeRes.Stdout)
-
-	commitArgs := []string{"--git-dir=" + shadowDir, "commit-tree", tree, "-m", "hasugit: pre-rollback safety backup"}
-	if head, err := realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "rev-parse", "--verify", "HEAD"); err == nil && head != "" {
-		commitArgs = append(commitArgs, "-p", head)
-	}
-	commitRes := realgit.Run(realGit, rootDir, commitArgs...)
-	if commitRes.ExitCode != 0 {
-		return ""
-	}
-	commitHash := strings.TrimSpace(commitRes.Stdout)
-	ref := "refs/hasugit/backups/" + time.Now().UTC().Format("20060102-150405")
-	if realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "update-ref", ref, commitHash).ExitCode != 0 {
-		return ""
-	}
-	return ref
+	return createBackupRef(realGit, rootDir, shadowDir, "backups", commit)
 }
 
 func copyGitSettings(realGit, rootDir, shadowDir string) {

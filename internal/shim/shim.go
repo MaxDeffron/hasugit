@@ -79,7 +79,7 @@ func Run(args []string) int {
 	}
 
 	parsed := parseGitArgs(args)
-	if parsed.forceReal {
+	if parsed.forceReal || parsed.subcmd == "" {
 		return execPassthrough(realGit, parsed.cleanArgs)
 	}
 
@@ -89,12 +89,11 @@ func Run(args []string) int {
 	}
 
 	rootDir, cfg, found, cfgErr := config.Find(startDir)
-	if cfgErr != nil || !found || !cfg.Enabled {
-		return execPassthrough(realGit, parsed.cleanArgs)
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "hasugit: cannot load project configuration: %v\n", cfgErr)
+		return 1
 	}
-
-	// No subcommand (e.g. `git --version`, `git --help`) -> direct passthrough.
-	if parsed.subcmd == "" {
+	if !found || !cfg.Enabled {
 		return execPassthrough(realGit, parsed.cleanArgs)
 	}
 
@@ -112,7 +111,11 @@ func Run(args []string) int {
 
 	// Build effective args (inject shadow --git-dir/--work-tree in shadow mode).
 	execArgs := parsed.cleanArgs
-	if cfg.Mode == config.ModeShadow && !parsed.hasExplicitGitDir && isGitDir(shadowDir) {
+	if cfg.Mode == config.ModeShadow && !parsed.hasExplicitGitDir {
+		if !config.IsShadowRepo(shadowDir) {
+			fmt.Fprintf(os.Stderr, "hasugit: missing or invalid shadow repository %s. Check the directory before running 'hgit init', or use 'git --real' explicitly.\n", shadowDir)
+			return 1
+		}
 		execArgs = append([]string{
 			"--git-dir=" + shadowDir,
 			"--work-tree=" + rootDir,
@@ -333,11 +336,6 @@ func isInteractive(subcmd string, subArgs []string) bool {
 		}
 	}
 	return false
-}
-
-func isGitDir(dir string) bool {
-	info, err := os.Stat(filepath.Join(dir, "HEAD"))
-	return err == nil && !info.IsDir()
 }
 
 func envTrue(name string) bool {

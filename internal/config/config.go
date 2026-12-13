@@ -110,12 +110,11 @@ func Find(startDir string) (string, Config, bool, error) {
 	}
 	for {
 		candidate := filepath.Join(dir, ConfigFileName)
-		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+		if _, statErr := os.Lstat(candidate); statErr == nil {
 			cfg, loadErr := Load(candidate)
-			if loadErr != nil {
-				return dir, cfg, true, loadErr
-			}
-			return dir, cfg, true, nil
+			return dir, cfg, true, loadErr
+		} else if !os.IsNotExist(statErr) {
+			return dir, Config{}, false, statErr
 		}
 		if _, statErr := os.Lstat(filepath.Join(dir, ".git")); statErr == nil {
 			return "", Config{}, false, nil // nested repo boundary
@@ -140,6 +139,9 @@ func Load(path string) (Config, error) {
 		return Default(), fmt.Errorf("%s: %w", path, err)
 	}
 	normalize(&cfg)
+	if !ValidMode(cfg.Mode) {
+		return cfg, fmt.Errorf("%s: invalid mode %q", path, cfg.Mode)
+	}
 	return cfg, nil
 }
 
@@ -204,6 +206,19 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 func ShadowGitDir(rootDir string) string {
 	return filepath.Join(rootDir, ShadowDirName)
+}
+
+// IsShadowRepo checks the layout created by hgit init. A symlink or gitfile
+// at the shadow path could redirect writes into the real repository.
+func IsShadowRepo(dir string) bool {
+	for _, name := range []string{"", "objects", "refs"} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	head, err := os.Lstat(filepath.Join(dir, "HEAD"))
+	return err == nil && head.Mode().IsRegular()
 }
 
 // ExcludeEntries are the paths HasuGit adds to info/exclude files.

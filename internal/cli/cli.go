@@ -26,6 +26,18 @@ func Run(args []string) int {
 		return 0
 	}
 
+	// These commands operate on fixed repository and index paths. An inherited
+	// override can make Git inspect one index and HasuGit replace another.
+	switch args[0] {
+	case "init", "mode", "checkpoint", "cp", "rollback", "promote":
+		for _, name := range []string{"GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"} {
+			if _, set := os.LookupEnv(name); set {
+				fmt.Fprintf(os.Stderr, "hgit %s: unset %s before managing this project\n", args[0], name)
+				return 1
+			}
+		}
+	}
+
 	switch args[0] {
 	case "help", "-h", "--help":
 		printHelp()
@@ -77,9 +89,9 @@ Usage:
       Create a quick snapshot commit in the shadow repo.
   hgit rollback [ref]
       Reset working tree to a shadow ref (defaults to HEAD; saves a safety backup ref first).
-  hgit promote [--squash -m "<msg>"] [--dry-run]
-      Preview changes against real .git, or squash-commit them into real .git
-      as one clean commit and sync .hasu-git to the new HEAD.
+  hgit promote [--squash -m "<msg>"] [--dry-run] [--include-worktree]
+      Preview changes, or commit the clean shadow HEAD tree into real .git.
+      --include-worktree opts into all files picked up by real git add -A.
   hgit stats [--json] [--reset]
       Show local metrology (bytes/chars/tokens saved per git subcommand).
   hgit shim install [--dir <path>]
@@ -104,11 +116,16 @@ func cmdInit(args []string) int {
 	cfgPath := filepath.Join(cwd, config.ConfigFileName)
 	alreadyHasConfig := false
 	cfg := config.Default()
-	if info, statErr := os.Stat(cfgPath); statErr == nil && !info.IsDir() {
-		if loaded, loadErr := config.Load(cfgPath); loadErr == nil {
-			cfg = loaded
-			alreadyHasConfig = true
+	if _, statErr := os.Lstat(cfgPath); statErr == nil {
+		cfg, err = config.Load(cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hgit init: %v\n", err)
+			return 1
 		}
+		alreadyHasConfig = true
+	} else if !os.IsNotExist(statErr) {
+		fmt.Fprintf(os.Stderr, "hgit init: %v\n", statErr)
+		return 1
 	}
 	seedFromGit := true
 
@@ -155,7 +172,7 @@ func cmdInit(args []string) int {
 	}
 
 	shadowDir := config.ShadowGitDir(cwd)
-	alreadyHadShadow := isGitDir(shadowDir)
+	alreadyHadShadow := config.IsShadowRepo(shadowDir)
 	_, realCommonDir, hasRealGit := resolveRealGitDirs(cwd)
 
 	if cfg.Mode == config.ModeShadow {
@@ -232,7 +249,7 @@ func cmdMode(args []string) int {
 	// If switching into shadow mode for the first time, initialize .hasu-git/.
 	if m == config.ModeShadow {
 		shadowDir := config.ShadowGitDir(rootDir)
-		if !isGitDir(shadowDir) {
+		if !config.IsShadowRepo(shadowDir) {
 			realGit, err := realgit.Resolve()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "hgit mode: %v\n", err)
@@ -291,11 +308,29 @@ func cmdStatus() int {
 	return 0
 }
 
-func cmdCheckpoint(args []string) int {
-	cwd, _ := os.Getwd()
+func shadowProject() (rootDir, shadowDir string, err error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", "", err
+	}
 	rootDir, cfg, found, err := config.Find(cwd)
-	if err != nil || !found {
-		fmt.Fprintln(os.Stderr, "hgit checkpoint: not initialized (run 'hgit init')")
+	if err != nil {
+		return "", "", err
+	}
+	if !found || cfg.Mode != config.ModeShadow {
+		return "", "", errors.New("requires an initialized HasuGit project in 'shadow' mode")
+	}
+	shadowDir = config.ShadowGitDir(rootDir)
+	if !config.IsShadowRepo(shadowDir) {
+		return "", "", fmt.Errorf("missing or invalid shadow repository %s", shadowDir)
+	}
+	return rootDir, shadowDir, nil
+}
+
+func cmdCheckpoint(args []string) int {
+	rootDir, shadowDir, err := shadowProject()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit checkpoint: %v\n", err)
 		return 1
 	}
 	realGit, err := realgit.Resolve()
@@ -309,17 +344,13 @@ func cmdCheckpoint(args []string) int {
 		msg = "checkpoint " + time.Now().Format("2006-01-02 15:04:05")
 	}
 
-	var gitArgs []string
-	if cfg.Mode == config.ModeShadow {
-		gitArgs = []string{"--git-dir=" + config.ShadowGitDir(rootDir), "--work-tree=" + rootDir}
-	}
-
-	if res := realgit.Run(realGit, rootDir, append(append([]string{}, gitArgs...), "add", "-A")...); res.ExitCode != 0 {
+	gitArgs := []string{"--git-dir=" + shadowDir, "--work-tree=" + rootDir}
+	if res := realgit.Run(realGit, rootDir, append(gitArgs, "add", "-A")...); res.ExitCode != 0 {
 		fmt.Fprintf(os.Stderr, "hgit checkpoint: %s\n", strings.TrimSpace(res.Stderr))
 		return 1
 	}
 
-	res := realgit.Run(realGit, rootDir, append(append([]string{}, gitArgs...), "commit", "-m", msg)...)
+	res := realgit.Run(realGit, rootDir, append(gitArgs, "commit", "-m", msg)...)
 	if res.ExitCode != 0 {
 		if res.Stdout != "" {
 			fmt.Fprint(os.Stderr, res.Stdout)
@@ -334,10 +365,9 @@ func cmdCheckpoint(args []string) int {
 }
 
 func cmdRollback(args []string) int {
-	cwd, _ := os.Getwd()
-	rootDir, cfg, found, err := config.Find(cwd)
-	if err != nil || !found {
-		fmt.Fprintln(os.Stderr, "hgit rollback: not initialized (run 'hgit init')")
+	rootDir, shadowDir, err := shadowProject()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit rollback: %v\n", err)
 		return 1
 	}
 	realGit, err := realgit.Resolve()
@@ -351,15 +381,19 @@ func cmdRollback(args []string) int {
 		ref = args[0]
 	}
 
-	var gitArgs []string
-	var backupRef string
-	if cfg.Mode == config.ModeShadow {
-		shadowDir := config.ShadowGitDir(rootDir)
-		gitArgs = []string{"--git-dir=" + shadowDir, "--work-tree=" + rootDir}
-		backupRef = saveRollbackBackup(realGit, rootDir, shadowDir)
+	target, err := realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit rollback: invalid target %q: %v\n", ref, err)
+		return 1
 	}
+	backupRef, err := saveRollbackBackup(realGit, rootDir, shadowDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit rollback: safety backup failed, skipping reset: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Saved pre-rollback snapshot at %s\n", backupRef)
 
-	res := realgit.Run(realGit, rootDir, append(append([]string{}, gitArgs...), "reset", "--hard", ref)...)
+	res := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "--work-tree="+rootDir, "reset", "--hard", target)
 	if res.ExitCode != 0 {
 		if res.Stdout != "" {
 			fmt.Fprint(os.Stderr, res.Stdout)
@@ -370,9 +404,6 @@ func cmdRollback(args []string) int {
 		return res.ExitCode
 	}
 	fmt.Print(res.Stdout)
-	if backupRef != "" {
-		fmt.Printf("Saved pre-rollback snapshot at %s\n", backupRef)
-	}
 	return 0
 }
 
