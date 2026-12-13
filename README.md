@@ -29,14 +29,14 @@ untracked(1): test/export.test.js
 
 ## 30-Second Quickstart
 
-> **Version note** — The [safety fixes](https://github.com/MaxDeffron/hasugit/commit/4451fc6ab394a3b36f1ec60bfda9957d0fdcbc27) are on `main`. The v0.2.0 release predates them. Build from this checkout or use `@main` to get the fixes.
+> **Upgrading from v0.2.0?** [v0.2.1](https://github.com/MaxDeffron/hasugit/releases/tag/v0.2.1) includes [data safety fixes](https://github.com/MaxDeffron/hasugit/commit/4451fc6ab394a3b36f1ec60bfda9957d0fdcbc27). Update both `hgit` and the `git` shim. After upgrading, run `hgit version` and check that it reports `0.2.1`. Review the [new promotion rules](#review-and-promote) before using `--squash`.
 
 The [release workflow](.github/workflows/release.yml) publishes binaries and `checksums.txt` to [GitHub Releases](https://github.com/MaxDeffron/hasugit/releases). The `bin/` and `dist/` paths below are local build outputs. The repository tracks source code and build scripts.
 
 ### Install via Go (any OS, Go 1.22+)
 
 ```bash
-go install github.com/MaxDeffron/hasugit/cmd/hgit@main
+go install github.com/MaxDeffron/hasugit/cmd/hgit@v0.2.1
 hgit shim install
 hgit shim env
 ```

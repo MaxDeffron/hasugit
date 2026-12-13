@@ -18,7 +18,7 @@ import (
 	"github.com/MaxDeffron/hasugit/internal/realgit"
 )
 
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 func Run(args []string) int {
 	if len(args) == 0 {
