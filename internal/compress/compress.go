@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/MaxDeffron/hasugit/internal/config"
@@ -14,26 +15,23 @@ import (
 
 // Options controls a single compression pass.
 type Options struct {
-	Subcmd    string
-	SubArgs   []string
-	RawStdout string
-	ExitCode  int
-	Config    config.Config
-	StartDir  string // effective working directory (cwd or after -C)
-	RootDir   string // repo root containing .hasugit.json
+	Subcmd     string
+	SubArgs    []string
+	RawStdout  string
+	ExitCode   int
+	Config     config.Config
+	StartDir   string // effective working directory (cwd or after -C)
+	ChangedDir bool
+	RootDir    string // repo root containing .hasugit.json
 }
 
 // Result is the output of ApplyWithOptions.
 type Result struct {
 	Stdout string
-	// Notes holds non-patch diagnostic lines (e.g. omitted-file notices in
-	// unified/patch mode) that must go to stderr so stdout stays valid for
-	// `git apply`.
-	Notes string
 }
 
 // Apply is the concise helper for callers and tests that do not need subdir
-// path resolution or separate stderr notes.
+// path resolution.
 func Apply(subcmd string, subArgs []string, rawStdout string, exitCode int, cfg config.Config) string {
 	res := ApplyWithOptions(Options{
 		Subcmd:    subcmd,
@@ -52,7 +50,7 @@ func ApplyWithOptions(opts Options) Result {
 	if opts.ExitCode != 0 || len(raw) == 0 {
 		return Result{Stdout: raw}
 	}
-	if hasMachineOrCustomFormatFlag(opts.Subcmd, opts.SubArgs) {
+	if PreserveOutput(opts.Subcmd, opts.SubArgs, opts.Config) {
 		return Result{Stdout: raw}
 	}
 
@@ -75,69 +73,75 @@ func ApplyWithOptions(opts Options) Result {
 		return Result{Stdout: raw}
 	}
 
-	// Never make output larger than raw git output (unless unified mode omitted
-	// files to stderr, where stdout is already strictly smaller).
-	if len(res.Stdout)+len(res.Notes) >= len(raw) && len(res.Notes) == 0 {
+	// Never make output larger than raw git output.
+	if len(res.Stdout) >= len(raw) {
 		return Result{Stdout: raw}
 	}
 	return res
 }
 
 func buildDiffOptions(opts Options) DiffOptions {
-	patchFlag := hasPatchPreservingFlag(opts.SubArgs)
+	hint := "git --raw"
+	if opts.ChangedDir || opts.StartDir != "" && opts.RootDir != "" && opts.StartDir != opts.RootDir {
+		hint += " -C " + quoteForHint(opts.RootDir)
+	}
+	hint += " " + opts.Subcmd
+	for _, arg := range opts.SubArgs {
+		if arg == "--" {
+			break
+		}
+		hint += " " + quoteForHint(arg)
+	}
 	return DiffOptions{
-		Unified:         opts.Config.DiffFormat == config.DiffUnified || patchFlag,
-		PatchFlag:       patchFlag,
-		PreserveContext: hasExplicitContextFlag(opts.SubArgs),
-		ExplicitPaths:   extractExplicitPaths(opts.SubArgs, opts.StartDir, opts.RootDir),
+		Hint:          hint,
+		ExplicitPaths: extractExplicitPaths(opts.SubArgs, opts.StartDir, opts.RootDir),
 	}
 }
 
-// hasPatchPreservingFlag reports whether the caller asked for a patch-oriented
-// diff format that must remain 100% valid `git apply` input.
-func hasPatchPreservingFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if a == "--patch" || a == "-p" || a == "-u" ||
-			a == "--binary" || a == "--full-index" {
+// Only HEAD and its ancestors unambiguously name commits. A bare object
+// ID, tag or ref can point to a blob whose bytes look exactly like a patch.
+var headCommit = regexp.MustCompile(`^HEAD([~^][0-9]*)*$`)
+
+// PreserveOutput keeps explicit exports, custom formats and unfamiliar
+// argument combinations byte-for-byte intact, including their stderr.
+func PreserveOutput(subcmd string, args []string, cfg config.Config) bool {
+	if hasMachineOrCustomFormatFlag(subcmd, args) {
+		return true
+	}
+	switch subcmd {
+	case "diff", "show":
+		if cfg.DiffFormat == config.DiffUnified {
 			return true
+		}
+		for i, a := range args {
+			if a == "--" {
+				return i+1 < len(args)
+			}
+			if subcmd == "show" {
+				if i != 0 || !headCommit.MatchString(a) {
+					return true
+				}
+			} else if strings.HasPrefix(a, "-") && a != "--cached" && a != "--staged" && a != "-M" && a != "-C" {
+				return true
+			}
+			if filepath.IsAbs(a) || strings.HasPrefix(filepath.ToSlash(a), "../") || strings.ContainsAny(a, ":*?[") {
+				return true
+			}
+		}
+	case "log":
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if strings.HasPrefix(a, "-") && !logFlag.MatchString(a) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// hasExplicitContextFlag reports whether the caller explicitly specified diff
-// context lines (-U<N>, -U <N>, --unified[=<N>], -W, --function-context).
-func hasExplicitContextFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if a == "-U" || a == "--unified" || strings.HasPrefix(a, "--unified=") ||
-			a == "-W" || a == "--function-context" ||
-			strings.HasPrefix(a, "--inter-hunk-context") {
-			return true
-		}
-		if len(a) >= 3 && strings.HasPrefix(a, "-U") && isAllDigits(a[2:]) {
-			return true
-		}
-	}
-	return false
-}
-
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
+var logFlag = regexp.MustCompile(`^(-[0-9]+|-n[0-9]*|--max-count(=[0-9]+)?|--all|--first-parent|--no-merges|--reverse|--decorate(=short)?)$`)
 
 func hasMachineOrCustomFormatFlag(subcmd string, args []string) bool {
 	for _, a := range args {
@@ -155,21 +159,9 @@ func hasMachineOrCustomFormatFlag(subcmd string, args []string) bool {
 			strings.HasPrefix(a, "--format") || strings.HasPrefix(a, "--pretty") {
 			return true
 		}
-		switch subcmd {
-		case "status":
-			if a == "--short" || a == "-v" || a == "--verbose" ||
+		if subcmd == "status" {
+			if strings.HasPrefix(a, "--ignored") || a == "--short" || a == "-v" || a == "--verbose" ||
 				(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "sv")) {
-				return true
-			}
-		case "log":
-			if a == "--oneline" || a == "-p" || a == "--patch" ||
-				a == "--graph" || a == "--cc" || a == "--full-diff" {
-				return true
-			}
-		case "diff", "show":
-			if a == "--word-diff" || strings.HasPrefix(a, "--word-diff=") ||
-				a == "--color-words" || strings.HasPrefix(a, "--color-words=") ||
-				a == "--cc" || a == "-s" || a == "--no-patch" {
 				return true
 			}
 		}
@@ -192,30 +184,8 @@ func hasLogLimitFlag(args []string) bool {
 	return false
 }
 
-// diffValueFlags are diff/show flags that consume the next argument as a value
-// (not a file path).
-var diffValueFlags = map[string]bool{
-	"-U":                   true,
-	"-S":                   true,
-	"-G":                   true,
-	"-O":                   true,
-	"-L":                   true,
-	"--output":             true,
-	"--diff-filter":        true,
-	"--src-prefix":         true,
-	"--dst-prefix":         true,
-	"--line-prefix":        true,
-	"--relative":           true,
-	"--inter-hunk-context": true,
-	"--find-renames":       true,
-	"--find-copies":        true,
-	"--abbrev":             true,
-	"--color":              true,
-	"--submodule":          true,
-}
-
-// extractExplicitPaths returns repo-relative file/dir paths explicitly requested
-// by the caller (after "--", or as path-like positional arguments).
+// extractExplicitPaths resolves positional paths in compact diff requests.
+// Requests with an explicit "-- <path>" already pass through unchanged.
 // When startDir is a subdirectory of rootDir, relative arguments are resolved
 // both verbatim and relative to rootDir so `git diff foo.go` inside `src/`
 // matches `src/foo.go`.
@@ -242,20 +212,9 @@ func extractExplicitPaths(args []string, startDir, rootDir string) map[string]bo
 		}
 	}
 
-	afterDash := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
+	for _, a := range args {
 		if a == "--" {
-			afterDash = true
-			continue
-		}
-		if afterDash {
-			addPath(a)
-			continue
-		}
-		if diffValueFlags[a] {
-			i++ // skip flag value
-			continue
+			break
 		}
 		if strings.HasPrefix(a, "-") || strings.Contains(a, "..") {
 			continue

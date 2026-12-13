@@ -19,6 +19,7 @@ import (
 
 type parsedGitArgs struct {
 	targetDir         string
+	dirErr            error
 	hasExplicitGitDir bool
 	forceReal         bool
 	forceRaw          bool
@@ -83,10 +84,11 @@ func Run(args []string) int {
 		return execPassthrough(realGit, parsed.cleanArgs)
 	}
 
-	startDir := parsed.targetDir
-	if startDir == "" {
-		startDir, _ = os.Getwd()
+	if parsed.dirErr != nil {
+		fmt.Fprintf(os.Stderr, "hasugit: cannot resolve Git working directory: %v\n", parsed.dirErr)
+		return 1
 	}
+	startDir := parsed.targetDir
 
 	rootDir, cfg, found, cfgErr := config.Find(startDir)
 	if cfgErr != nil {
@@ -97,6 +99,12 @@ func Run(args []string) int {
 		return execPassthrough(realGit, parsed.cleanArgs)
 	}
 
+	// Ignored paths include the entire shadow history. Even --raw must
+	// protect them. Allow previews, but never run a destructive -x/-X.
+	if parsed.subcmd == "clean" && unsafeClean(parsed.subArgs) {
+		fmt.Fprintln(os.Stderr, "hasugit: blocked git clean that could remove .hasu-git and .hasugit.json. Use a dry run and clean specific build outputs instead.")
+		return 2
+	}
 	shadowDir := config.ShadowGitDir(rootDir)
 
 	// In shadow mode, handle remote/init commands before injecting --git-dir.
@@ -120,6 +128,13 @@ func Run(args []string) int {
 			"--git-dir=" + shadowDir,
 			"--work-tree=" + rootDir,
 		}, parsed.cleanArgs...)
+	}
+
+	if parsed.subcmd == "clean" {
+		// Command-line excludes outrank project .gitignore negations.
+		at := len(execArgs) - len(parsed.subArgs)
+		execArgs = append(execArgs[:at:at], "-e", "/"+config.ShadowDirName+"/", "-e", "/"+config.ConfigFileName, "-e", "/.git")
+		execArgs = append(execArgs, parsed.subArgs...)
 	}
 
 	// Interactive or binary/streaming commands bypass buffering, while still
@@ -171,24 +186,20 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 
 	outStdout := rawStdout
 	outStderr := rawStderr
-	if doCompress {
+	if doCompress && !compress.PreserveOutput(subcmd, subArgs, cfg) {
+		cwd, _ := os.Getwd()
 		res := compress.ApplyWithOptions(compress.Options{
-			Subcmd:    subcmd,
-			SubArgs:   subArgs,
-			RawStdout: rawStdout,
-			ExitCode:  exitCode,
-			Config:    cfg,
-			StartDir:  startDir,
-			RootDir:   rootDir,
+			Subcmd:     subcmd,
+			SubArgs:    subArgs,
+			RawStdout:  rawStdout,
+			ExitCode:   exitCode,
+			Config:     cfg,
+			StartDir:   startDir,
+			RootDir:    rootDir,
+			ChangedDir: cwd != startDir,
 		})
 		outStdout = res.Stdout
 		outStderr = compress.CompressStderr(rawStderr, exitCode)
-		if res.Notes != "" {
-			if outStderr != "" && !strings.HasSuffix(outStderr, "\n") {
-				outStderr += "\n"
-			}
-			outStderr += res.Notes
-		}
 	}
 
 	if len(outStdout) > 0 {
@@ -212,8 +223,11 @@ func parseGitArgs(args []string) parsedGitArgs {
 		res.hasExplicitGitDir = true
 	}
 
-	cwd, _ := os.Getwd()
-	curDir := cwd
+	curDir, err := os.Getwd()
+	if err == nil {
+		curDir, err = filepath.EvalSymlinks(curDir)
+	}
+	res.dirErr = err
 
 	valueFlags := map[string]bool{
 		"-C":             true,
@@ -226,11 +240,15 @@ func parseGitArgs(args []string) parsedGitArgs {
 	}
 
 	resolveDir := func(p string) {
-		if filepath.IsAbs(p) {
-			curDir = filepath.Clean(p)
-		} else {
-			curDir = filepath.Join(curDir, p)
+		if res.dirErr != nil || p == "" {
+			return
 		}
+		// Join would collapse alias/.. before following the symlink.
+		// Resolve each -C as Git does when it changes directories.
+		if !filepath.IsAbs(p) {
+			p = curDir + string(filepath.Separator) + p
+		}
+		curDir, res.dirErr = filepath.EvalSymlinks(p)
 	}
 
 	clean := make([]string, 0, len(args))
@@ -341,4 +359,54 @@ func isInteractive(subcmd string, subArgs []string) bool {
 func envTrue(name string) bool {
 	v := strings.TrimSpace(strings.ToLower(os.Getenv(name)))
 	return v == "1" || v == "true" || v == "yes"
+}
+
+// Git clean accepts clustered short flags and -e consumes its argument.
+// An exclude with a negation can also re-include HasuGit's own files.
+func unsafeClean(args []string) bool {
+	dangerous, preview := false, false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		var pattern string
+		switch {
+		case a == "--dry-run":
+			preview = true
+		case strings.HasPrefix(a, "--no-"):
+			// Git accepts abbreviated negations, including --no-dry-run.
+			preview = false
+		case strings.HasPrefix(a, "--"):
+			name, value, attached := strings.Cut(a, "=")
+			if strings.HasPrefix("--exclude", name) {
+				if !attached && i+1 < len(args) {
+					i++
+					value = args[i]
+				}
+				pattern = value
+			}
+		case strings.HasPrefix(a, "-"):
+		flags:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'x', 'X':
+					dangerous = true
+				case 'n':
+					preview = true
+				case 'e':
+					pattern = a[j+1:]
+					if pattern == "" && i+1 < len(args) {
+						i++
+						pattern = args[i]
+					}
+					break flags
+				}
+			}
+		}
+		if strings.HasPrefix(pattern, "!") {
+			dangerous = true
+		}
+	}
+	return dangerous && !preview
 }

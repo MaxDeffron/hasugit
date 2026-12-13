@@ -41,6 +41,10 @@ func TestConfigFindStopsAtNestedGitBoundary(t *testing.T) {
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	outer, err := filepath.EvalSymlinks(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
 	root, _, found, err := Find(sub)
 	if err != nil || !found || root != outer {
 		t.Fatalf("expected subdir to find outer config, got root=%q found=%v err=%v", root, found, err)

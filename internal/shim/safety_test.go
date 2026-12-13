@@ -188,4 +188,115 @@ func TestShadowSafety(t *testing.T) {
 			t.Fatal("promoted tree or synchronized HEAD differs")
 		}
 	})
+	t.Run("clean preserves history and routing", func(t *testing.T) {
+		dir, run, reject, write := fixture(t)
+		run(hgit, "init")
+		write("data", "saved\n")
+		run(hgit, "cp", "checkpoint")
+		head := run(shim, "rev-parse", "HEAD")
+		for _, args := range [][]string{{"clean", "-fdx"}, {"--raw", "clean", "-X", "-df"}, {"clean", "-e", "-n", "-fdX"}, {"clean", "-fx", "-n", "--no-dry-run"}, {"clean", "-fd", "--exclude=!.hasugit.json"}} {
+			reject(shim, args...)
+		}
+		run(shim, "clean", "-fdxn")
+		write(".gitignore", "!/.hasugit.json\n!/.hasu-git/\n")
+		reject(hgit, "cp", "unsafe")
+		write("untracked", "remove me")
+		run(shim, "clean", "-fd")
+		if _, err := os.Stat(filepath.Join(dir, "untracked")); !os.IsNotExist(err) {
+			t.Fatal("ordinary clean did not run")
+		}
+		if run(shim, "rev-parse", "HEAD") != head || run(shim, "show", "HEAD:data") != "saved" {
+			t.Fatal("lost checkpoint or shadow routing")
+		}
+	})
+
+	t.Run("directory symlink resolves before dot dot", func(t *testing.T) {
+		dir, run, _, write := fixture(t)
+		run(hgit, "init")
+		if err := os.Mkdir(filepath.Join(dir, "sub"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(filepath.Join(dir, "sub"), alias); err != nil {
+			t.Skip(err)
+		}
+		before := run(git, "rev-parse", "HEAD")
+		write("sub/data", "only shadow\n")
+		run(shim, "-C", alias, "add", "data")
+		run(shim, "-C", alias, "-C", "..", "commit", "-qm", "via alias")
+		if run(shim, "show", "HEAD:sub/data") != "only shadow" || run(git, "rev-parse", "HEAD") != before || run(git, "diff", "--cached", "--name-only") != "" {
+			t.Fatal("unexpected real Git write")
+		}
+	})
+
+	t.Run("ignored file survives rollback", func(t *testing.T) {
+		dir, run, reject, write := fixture(t)
+		run(git, "rm", "data")
+		write(".gitignore", "/data\n")
+		run(git, "add", ".gitignore")
+		run(git, "commit", "-qm", "ignore former file")
+		run(hgit, "init")
+		write("data", "local only\n")
+		head := run(shim, "rev-parse", "HEAD")
+		for _, v := range []string{"0", "1"} {
+			t.Setenv("GIT_LITERAL_PATHSPECS", v)
+			reject(hgit, "rollback", "HEAD^")
+			data, err := os.ReadFile(filepath.Join(dir, "data"))
+			if err != nil || string(data) != "local only\n" || run(shim, "rev-parse", "HEAD") != head {
+				t.Fatal("lost ignored draft")
+			}
+		}
+	})
+
+	t.Run("no nested metadata and local excludes respected", func(t *testing.T) {
+		dir, run, _, write := fixture(t)
+		if err := os.Mkdir(filepath.Join(dir, "sub"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if _, code := runCmd(t, filepath.Join(dir, "sub"), env, hgit, "init"); code == 0 {
+			t.Fatal("accepted nested init")
+		}
+		write(".git/info/exclude", "/private.txt\n")
+		run(hgit, "init")
+		write("private.txt", "do not snapshot\n")
+		write("data", "change\n")
+		run(hgit, "cp", "snapshot")
+		if run(shim, "ls-tree", "--name-only", "HEAD", "private.txt") != "" {
+			t.Fatal("captured locally ignored file")
+		}
+	})
+
+	t.Run("formatter changing approved tree stops sync", func(t *testing.T) {
+		dir, run, reject, write := fixture(t)
+		run(hgit, "init")
+		write("data", "approved\n")
+		run(hgit, "cp", "approved")
+		approved := run(shim, "rev-parse", "HEAD")
+		if err := os.MkdirAll(filepath.Join(dir, ".git", "hooks"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		write(".git/hooks/pre-commit", "#!/bin/sh\nprintf 'changed\\n' > data\ngit add data\n")
+		if err := os.Chmod(filepath.Join(dir, ".git", "hooks", "pre-commit"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		output := reject(hgit, "promote", "--squash", "-m", "hook")
+		if !strings.Contains(output, "real commit") || run(git, "show", "HEAD:data") != "changed" || run(shim, "rev-parse", "HEAD") != approved {
+			t.Fatal(output)
+		}
+	})
+
+	t.Run("archive displaced branch on promotion", func(t *testing.T) {
+		_, run, _, write := fixture(t)
+		run(hgit, "init")
+		write("data", "main only\n")
+		run(hgit, "cp", "main")
+		old := run(shim, "rev-parse", "HEAD")
+		run(shim, "checkout", "-qb", "topic", "HEAD^")
+		write("data", "topic\n")
+		run(hgit, "cp", "topic")
+		run(hgit, "promote", "--squash", "-m", "topic")
+		if run(shim, "for-each-ref", "--format=%(objectname)", "refs/hasugit/pre-promote-branch/") != old {
+			t.Fatal("displaced branch no longer anchored")
+		}
+	})
 }

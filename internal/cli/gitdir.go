@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -76,7 +77,10 @@ func ensureGitExclude(commonGitDir string, entries []string) error {
 		return err
 	}
 	excludePath := filepath.Join(infoDir, "exclude")
-	existingBytes, _ := os.ReadFile(excludePath)
+	existingBytes, err := os.ReadFile(excludePath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	existing := string(existingBytes)
 
 	present := make(map[string]bool)
@@ -176,6 +180,17 @@ func initShadowRepo(realGit, rootDir, shadowDir string, seedFromRealGit bool) er
 		}
 	}
 
+	// Copy local ignore rules once, before any baseline snapshot. Keep
+	// their original ordering (including negations) and protect our paths.
+	if _, common, ok := resolveRealGitDirs(rootDir); ok {
+		exclude := filepath.Join(common, "info", "exclude")
+		if err := copyFileAtomic(exclude, filepath.Join(tmpDir, "info", "exclude")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := ensureGitExclude(tmpDir, shadowExcludeEntries()); err != nil {
+			return err
+		}
+	}
 	if exists {
 		if err := os.Rename(shadowDir, previous); err != nil {
 			return err
@@ -198,6 +213,10 @@ func initShadowRepo(realGit, rootDir, shadowDir string, seedFromRealGit bool) er
 		if err := os.Remove(previous); err != nil {
 			return fmt.Errorf("previous data retained at %s: %w", previous, err)
 		}
+	}
+
+	if err := checkMetadataIgnored(realGit, rootDir, shadowDir); err != nil {
+		return err
 	}
 
 	// Create baseline snapshot AFTER moving tmpDir -> shadowDir so no temporary
@@ -283,7 +302,17 @@ func syncShadowToRealHead(realGit, rootDir, shadowDir string) (backupRef string,
 	}
 
 	if realBranch != "" {
-		if err := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "update-ref", "refs/heads/"+realBranch, realHead).Err(); err != nil {
+		// The destination may be a different branch with unpromoted work.
+		dest := "refs/heads/" + realBranch
+		current, _ := realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "symbolic-ref", "HEAD")
+		if current != dest {
+			if old, err := realgit.Output(realGit, rootDir, "--git-dir="+shadowDir, "rev-parse", "--verify", dest); err == nil && old != realHead {
+				if _, err := createBackupRef(realGit, rootDir, shadowDir, "pre-promote-branch", old); err != nil {
+					return backupRef, err
+				}
+			}
+		}
+		if err := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "update-ref", dest, realHead).Err(); err != nil {
 			return backupRef, err
 		}
 		if err := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "symbolic-ref", "HEAD", "refs/heads/"+realBranch).Err(); err != nil {
@@ -421,6 +450,63 @@ func copyFileAtomic(src, dst string) error {
 		// remove target only if needed or return error cleanly.
 		os.Remove(tmpName)
 		return err
+	}
+	return nil
+}
+
+// Ignored untracked files are absent from the backup. Reject both exact
+// collisions and file/directory replacements before invoking reset --hard.
+func checkRollbackPaths(git, root, shadow, target string) error {
+	dir := "--git-dir=" + shadow
+	ignored, err := realgit.Output(git, root, dir, "--work-tree="+root, "--no-literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ":(exclude,top).git", ":(exclude,top)"+config.ShadowDirName)
+	if err != nil {
+		return err
+	}
+	tree, err := realgit.Output(git, root, dir, "ls-tree", "-rz", "--name-only", target)
+	if err != nil {
+		return err
+	}
+	fold, _ := realgit.Output(git, root, dir, "config", "--bool", "core.ignorecase")
+	if fold == "true" {
+		ignored = strings.ToLower(ignored)
+		tree = strings.ToLower(tree)
+	}
+	files, dirs := map[string]bool{}, map[string]bool{}
+	for _, name := range strings.Split(ignored, "\x00") {
+		if name == "" {
+			continue
+		}
+		name = strings.TrimSuffix(name, "/")
+		files[name] = true
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			dirs[parent] = true
+		}
+	}
+	files[config.ShadowDirName] = true
+	files[config.ConfigFileName] = true
+	for _, name := range strings.Split(tree, "\x00") {
+		if name == "" {
+			continue
+		}
+		if dirs[name] {
+			return fmt.Errorf("target would replace a directory containing ignored files: %q", name)
+		}
+		for p := name; p != "."; p = path.Dir(p) {
+			if files[p] {
+				return fmt.Errorf("target would overwrite ignored or reserved path %q", p)
+			}
+		}
+	}
+	return nil
+}
+
+// .gitignore negations can override info/exclude. Check effective rules
+// before snapshots, including after a project changes its ignore file.
+func checkMetadataIgnored(git, root, dir string) error {
+	for _, p := range []string{config.ShadowDirName + "/", config.ConfigFileName} {
+		if realgit.Run(git, root, "--git-dir="+dir, "--work-tree="+root, "check-ignore", "-q", "--no-index", "--", p).ExitCode != 0 {
+			return fmt.Errorf("cannot confirm %s is ignored. Check .gitignore and info/exclude", p)
+		}
 	}
 	return nil
 }

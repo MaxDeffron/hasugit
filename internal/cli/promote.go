@@ -111,6 +111,10 @@ func cmdPromote(args []string) int {
 		return 1
 	}
 
+	if err := checkMetadataIgnored(realGit, rootDir, realGitDir); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote: %v\n", err)
+		return 1
+	}
 	// Reserve Git's index lock and use it as a private candidate index. The
 	// original index stays intact on every failure, including a rejected hook.
 	indexPath := filepath.Join(realGitDir, "index")
@@ -176,18 +180,16 @@ func cmdPromote(args []string) int {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: staging failed: %v\n", err)
 		return 1
 	}
-	if !includeWorktree {
-		// The real repository may have different excludes or filters. Check the
-		// exact tree about to be committed, even when shadow status was clean.
-		tree := runGitEnv(realGit, rootDir, env, "write-tree")
-		if err := tree.Err(); err != nil {
-			fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
-			return 1
-		}
-		if strings.TrimSpace(tree.Stdout) != expectedTree {
-			fmt.Fprintln(os.Stderr, "hgit promote --squash: real Git would commit a different tree from shadow HEAD. Review 'hgit promote' before using --include-worktree.")
-			return 1
-		}
+	// Hooks may modify the candidate between this check and commit.
+	tree := runGitEnv(realGit, rootDir, env, "write-tree")
+	if err := tree.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
+		return 1
+	}
+	candidate := strings.TrimSpace(tree.Stdout)
+	if !includeWorktree && candidate != expectedTree {
+		fmt.Fprintln(os.Stderr, "hgit promote --squash: real Git would commit a different tree from shadow HEAD. Review 'hgit promote' before using --include-worktree.")
+		return 1
 	}
 	if dryRun {
 		fmt.Printf("[dry-run] Would squash working-tree changes in %s into one real .git commit:\n", rootDir)
@@ -218,6 +220,11 @@ func cmdPromote(args []string) int {
 	}
 	newShortHead, _ := realgit.Output(realGit, rootDir, "rev-parse", "--short", "HEAD")
 
+	actual, err := realgit.Output(realGit, rootDir, "rev-parse", "--verify", "HEAD^{tree}")
+	if err != nil || actual != candidate {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit %s succeeded, but its tree could not be verified against %s. Check hooks and inspect git --real show before proceeding. Shadow history was left unchanged. Do not retry the commit.\n", newShortHead, candidate)
+		return 1
+	}
 	backupRef, syncErr := syncShadowToRealHead(realGit, rootDir, shadowDir)
 	if syncErr != nil {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit %s succeeded, but failed to sync %s: %v\n",

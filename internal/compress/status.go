@@ -62,7 +62,8 @@ func CompressStatus(raw string) string {
 		case strings.HasPrefix(line, "and have ") && strings.Contains(line, "different commit"):
 			syncLines = append(syncLines, line)
 			continue
-		case strings.HasPrefix(line, "You are currently ") ||
+		case strings.Contains(line, "still merging") ||
+			strings.HasPrefix(line, "You are currently ") ||
 			strings.HasPrefix(line, "interactive rebase in progress") ||
 			strings.HasPrefix(line, "rebase in progress") ||
 			strings.HasPrefix(line, "You have unmerged paths"):
@@ -132,7 +133,7 @@ func CompressStatus(raw string) string {
 			fmt.Fprintf(&b, "untracked(%d): %s\n", len(untracked), strings.Join(untracked, ", "))
 		}
 	}
-	if len(unmerged) == 0 && len(staged) == 0 && len(modified) == 0 && len(untracked) == 0 {
+	if len(stateBanners) == 0 && len(unmerged) == 0 && len(staged) == 0 && len(modified) == 0 && len(untracked) == 0 {
 		b.WriteString("clean\n")
 	}
 	return b.String()

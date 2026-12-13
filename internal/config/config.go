@@ -104,7 +104,11 @@ func ValidMode(m Mode) bool {
 // root contains its own .git (a nested repo, submodule or worktree checkout),
 // it is NOT hijacked by an outer HasuGit root.
 func Find(startDir string) (string, Config, bool, error) {
-	dir, err := filepath.Abs(startDir)
+	dir, err := filepath.EvalSymlinks(startDir)
+	if err != nil {
+		return "", Config{}, false, err
+	}
+	dir, err = filepath.Abs(dir)
 	if err != nil {
 		return "", Config{}, false, err
 	}

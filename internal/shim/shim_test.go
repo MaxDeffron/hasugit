@@ -372,28 +372,33 @@ func TestExplicitContextAndValidGitApplyPatch(t *testing.T) {
 		t.Fatalf("expected -U5 context preserved, got code=%d:\n%s", u5Code, u5Out)
 	}
 
-	// 2. Explicit --patch produces 100% valid `git apply` patch on stdout + omission note on stderr!
+	// Check the entire resulting tree. A partial patch can pass apply --check.
 	patchStdout, patchStderr, patchCode := runCmdSep(t, repo, shimEnv, gitShim, "diff", "--patch")
-	if patchCode != 0 {
-		t.Fatalf("git diff --patch failed: %s", patchStderr)
+	raw, _, code := runCmdSep(t, repo, nil, realGit, "diff", "--patch")
+	if code != 0 || patchCode != 0 || patchStdout != raw || !strings.Contains(raw, "package-lock.json") {
+		t.Fatalf("incomplete patch: %s\n%s", patchStderr, patchStdout)
 	}
-	if !strings.Contains(patchStderr, "omitted 1 noisy file(s): package-lock.json") {
-		t.Fatalf("expected omission notice on stderr in patch mode, got stderr=%q", patchStderr)
-	}
-	if strings.Contains(patchStdout, "[hasugit:") || strings.Contains(patchStdout, "package-lock.json") {
-		t.Fatalf("patch stdout polluted:\n%s", patchStdout)
-	}
-
-	// Verify REAL `git apply --check` accepts the generated patch cleanly on a fresh checkout!
 	patchFile := filepath.Join(t.TempDir(), "test.patch")
-	_ = os.WriteFile(patchFile, []byte(patchStdout), 0o644)
-
-	// Revert code.txt and crlf.txt to HEAD, then apply our tightened patch!
-	_ = os.WriteFile(filepath.Join(repo, "code.txt"), []byte(origContent), 0o644)
-	_ = os.WriteFile(filepath.Join(repo, "crlf.txt"), []byte(origCRLF), 0o644)
-	applyOut, applyCode := runCmd(t, repo, nil, realGit, "apply", "--check", patchFile)
-	if applyCode != 0 {
-		t.Fatalf("REAL git apply --check FAILED on tightened unified patch (code=%d):\n%s\nPATCH:\n%s", applyCode, applyOut, patchStdout)
+	if err := os.WriteFile(patchFile, []byte(patchStdout), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	indexEnv := []string{"GIT_INDEX_FILE=" + filepath.Join(t.TempDir(), "index")}
+	indexGit := func(args ...string) string {
+		t.Helper()
+		out, errOut, code := runCmdSep(t, repo, indexEnv, realGit, args...)
+		if code != 0 {
+			t.Fatalf("%v failed: %s", args, errOut)
+		}
+		return out
+	}
+	indexGit("read-tree", "HEAD")
+	indexGit("add", "-A")
+	wantTree := indexGit("write-tree")
+	indexGit("read-tree", "HEAD")
+	indexGit("apply", "--cached", "--check", patchFile)
+	indexGit("apply", "--cached", patchFile)
+	if got := indexGit("write-tree"); got != wantTree {
+		t.Fatalf("applied tree %s, want %s", got, wantTree)
 	}
 
 	// 3. Test diff_format: "unified" in .hasugit.json + git show -U5

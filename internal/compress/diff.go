@@ -10,22 +10,19 @@ import (
 
 // DiffOptions configures diff/show compression behavior.
 type DiffOptions struct {
-	Unified         bool // preserve valid git-apply unified diff headers & hunks
-	PatchFlag       bool // explicit --patch/-p/--binary/--full-index (disable truncation)
-	PreserveContext bool // explicit -U<N>/--unified/-W (never tighten context)
-	ExplicitPaths   map[string]bool
+	Hint          string
+	ExplicitPaths map[string]bool
 }
 
 type diffFile struct {
-	path       string
-	oldPath    string
-	status     string // M, A, D, R, C
-	isBinary   bool
-	added      int
-	deleted    int
-	rawHeader  []string // exact lines before the first @@ (includes binary patch body)
-	hunks      []diffHunk
-	rawLines   int
+	path     string
+	oldPath  string
+	status   string // M, A, D, R, C
+	isBinary bool
+	added    int
+	deleted  int
+	modes    []string
+	hunks    []diffHunk
 }
 
 type diffHunk struct {
@@ -36,51 +33,29 @@ type diffHunk struct {
 // CompressShow compresses `git show` output using compact defaults.
 func CompressShow(raw string, cfg config.Config, explicitPaths map[string]bool) string {
 	return CompressShowWithOptions(raw, cfg, DiffOptions{
-		Unified:       cfg.DiffFormat == config.DiffUnified,
 		ExplicitPaths: explicitPaths,
 	}).Stdout
 }
 
 // CompressShowWithOptions compresses `git show` output (commit header + diff).
 func CompressShowWithOptions(raw string, cfg config.Config, opts DiffOptions) Result {
-	// Never alter combined merge diffs (`diff --cc` / `diff --combined`).
-	if strings.Contains(raw, "\ndiff --cc ") || strings.HasPrefix(raw, "diff --cc ") ||
-		strings.Contains(raw, "\ndiff --combined ") || strings.HasPrefix(raw, "diff --combined ") {
+	if cfg.DiffFormat == config.DiffUnified || !strings.HasPrefix(raw, "commit ") || strings.Contains(raw, "\ncommit ") || unusualDiff(raw) {
 		return Result{Stdout: raw}
 	}
-
 	idx := strings.Index(raw, "\ndiff --git ")
 	if idx == -1 {
-		if strings.HasPrefix(raw, "diff --git ") {
-			return CompressDiffWithOptions(raw, cfg, opts)
-		}
-		// Blob output (`git show HEAD:file`) has no `commit ` header -> return untouched.
-		if !strings.HasPrefix(raw, "commit ") {
-			return Result{Stdout: raw}
-		}
-		if opts.Unified {
-			return Result{Stdout: raw}
-		}
 		return Result{Stdout: compressCommitHeader(raw) + "\n"}
 	}
-
-	headerPart := raw[:idx]
-	diffPart := raw[idx+1:]
-	diffRes := CompressDiffWithOptions(diffPart, cfg, opts)
-
-	if opts.Unified {
-		// Preserve full commit header in unified/patch mode.
-		if diffRes.Stdout == "" {
-			return Result{Stdout: headerPart + "\n", Notes: diffRes.Notes}
-		}
-		return Result{Stdout: headerPart + "\n" + diffRes.Stdout, Notes: diffRes.Notes}
+	if opts.Hint == "" {
+		opts.Hint = "git --raw show"
 	}
-
+	headerPart := raw[:idx]
+	diffRes := CompressDiffWithOptions(raw[idx+1:], cfg, opts)
 	compactHeader := compressCommitHeader(headerPart)
 	if compactHeader == "" {
 		return diffRes
 	}
-	return Result{Stdout: compactHeader + "\n" + diffRes.Stdout, Notes: diffRes.Notes}
+	return Result{Stdout: compactHeader + "\n" + diffRes.Stdout}
 }
 
 func compressCommitHeader(header string) string {
@@ -138,130 +113,53 @@ func compressCommitHeader(header string) string {
 // CompressDiff compresses unified git diff output using compact/configured defaults.
 func CompressDiff(raw string, cfg config.Config, explicitPaths map[string]bool) string {
 	return CompressDiffWithOptions(raw, cfg, DiffOptions{
-		Unified:       cfg.DiffFormat == config.DiffUnified,
 		ExplicitPaths: explicitPaths,
 	}).Stdout
 }
 
-// CompressDiffWithOptions parses unified git diff output and produces either:
-//   - compact LLM-friendly output (default), or
-//   - 100% valid `git apply`-compatible unified diff output (when opts.Unified is true).
-func CompressDiffWithOptions(raw string, cfg config.Config, opts DiffOptions) Result {
-	// Never alter combined merge-conflict diffs.
-	if strings.Contains(raw, "\ndiff --cc ") || strings.HasPrefix(raw, "diff --cc ") ||
-		strings.Contains(raw, "\ndiff --combined ") || strings.HasPrefix(raw, "diff --combined ") {
-		return Result{Stdout: raw}
+func unusualDiff(raw string) bool {
+	for _, prefix := range []string{"diff --cc ", "diff --combined ", "Submodule ", "GIT binary patch"} {
+		if strings.HasPrefix(raw, prefix) || strings.Contains(raw, "\n"+prefix) {
+			return true
+		}
 	}
-	if !strings.Contains(raw, "diff --git ") {
-		return Result{Stdout: raw}
-	}
-
-	input := raw
-	if !opts.Unified {
-		input = strings.ReplaceAll(raw, "\r\n", "\n")
-	}
-
-	files := parseUnifiedDiff(input)
-	if len(files) == 0 {
-		return Result{Stdout: raw}
-	}
-
-	if opts.Unified {
-		return renderUnifiedDiff(files, cfg, opts)
-	}
-	return renderCompactDiff(files, cfg, opts)
+	return false
 }
 
-func renderUnifiedDiff(files []diffFile, cfg config.Config, opts DiffOptions) Result {
-	var out strings.Builder
-	var omittedNoisy []string
-	var omittedBudget []string
-	totalLinesWritten := 0
-
-	for _, f := range files {
-		isExplicit := matchesExplicitPath(f.path, opts.ExplicitPaths) ||
-			(f.oldPath != "" && matchesExplicitPath(f.oldPath, opts.ExplicitPaths))
-
-		if !isExplicit && matchesIgnore(f.path, cfg.IgnorePatterns) {
-			omittedNoisy = append(omittedNoisy, fmt.Sprintf("%s (+%d/-%d)", f.path, f.added, f.deleted))
-			continue
-		}
-
-		// Render this file completely into a temporary buffer so we never
-		// emit a half-truncated file that would break `git apply`.
-		var fileBuf strings.Builder
-		fileLineCount := 0
-		for _, hdr := range f.rawHeader {
-			fileBuf.WriteString(hdr)
-			fileBuf.WriteByte('\n')
-			fileLineCount++
-		}
-		if !f.isBinary {
-			for _, h := range f.hunks {
-				var subHunks []diffHunk
-				if opts.PreserveContext {
-					subHunks = []diffHunk{h}
-				} else {
-					subHunks = tightenHunkValid(h, cfg.ContextLines)
-				}
-				for _, sh := range subHunks {
-					fileBuf.WriteString(sh.header)
-					fileBuf.WriteByte('\n')
-					fileLineCount++
-					for _, l := range sh.lines {
-						fileBuf.WriteString(l)
-						fileBuf.WriteByte('\n')
-						fileLineCount++
-					}
-				}
-			}
-		}
-
-		// In unified mode (without explicit --patch/--binary/--full-index),
-		// apply whole-file budget caps only after emitting at least one file,
-		// so stdout stays a valid patch and never returns an empty patch when
-		// one large file was modified.
-		if !opts.PatchFlag && !isExplicit && cfg.MaxDiffLines > 0 &&
-			totalLinesWritten > 0 && totalLinesWritten+fileLineCount > cfg.MaxDiffLines {
-			omittedBudget = append(omittedBudget, fmt.Sprintf("%s (+%d/-%d)", f.path, f.added, f.deleted))
-			continue
-		}
-
-		out.WriteString(fileBuf.String())
-		totalLinesWritten += fileLineCount
+// CompressDiffWithOptions renders only ordinary compact review output.
+// Unified output never passes through the parser or file/line budgets.
+func CompressDiffWithOptions(raw string, cfg config.Config, opts DiffOptions) Result {
+	if cfg.DiffFormat == config.DiffUnified || !strings.HasPrefix(raw, "diff --git ") || unusualDiff(raw) {
+		return Result{Stdout: raw}
 	}
-
-	var notes strings.Builder
-	if len(omittedNoisy) > 0 {
-		fmt.Fprintf(&notes, "[hasugit: omitted %d noisy file(s): %s — run 'git diff -- <file>' to inspect]\n",
-			len(omittedNoisy), strings.Join(omittedNoisy, ", "))
+	if opts.Hint == "" {
+		opts.Hint = "git --raw diff"
 	}
-	if len(omittedBudget) > 0 {
-		fmt.Fprintf(&notes, "[hasugit: omitted %d file(s) over unified diff budget: %s — run 'git diff -- <file>' or 'git diff --patch']\n",
-			len(omittedBudget), strings.Join(omittedBudget, ", "))
-	}
-	return Result{
-		Stdout: out.String(),
-		Notes:  notes.String(),
-	}
+	files := parseUnifiedDiff(strings.ReplaceAll(raw, "\r\n", "\n"))
+	return renderCompactDiff(files, cfg, opts)
 }
 
 func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Result {
 	var out strings.Builder
-	var omittedNoisy []string
+	var omittedNoisy, omittedPaths []string
 	totalLinesWritten := 0
 	budgetHit := false
+	summaries := 0
 
 	for _, f := range files {
 		isExplicit := matchesExplicitPath(f.path, opts.ExplicitPaths) ||
 			(f.oldPath != "" && matchesExplicitPath(f.oldPath, opts.ExplicitPaths))
 
 		if !isExplicit && matchesIgnore(f.path, cfg.IgnorePatterns) {
+			omittedPaths = append(omittedPaths, quotePathForHint(f.path))
 			omittedNoisy = append(omittedNoisy, fmt.Sprintf("%s (+%d/-%d)", f.path, f.added, f.deleted))
 			continue
 		}
 
 		header := formatFileHeader(f)
+		if len(f.modes) > 0 {
+			header += " [" + strings.Join(f.modes, ", ") + "]"
+		}
 
 		if f.isBinary {
 			out.WriteString(header + " [binary]\n")
@@ -271,7 +169,14 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 
 		if !isExplicit && (budgetHit || (cfg.MaxDiffLines > 0 && totalLinesWritten >= cfg.MaxDiffLines)) {
 			budgetHit = true
-			fmt.Fprintf(&out, "%s [summary only — run 'git diff -- %s']\n", header, quoteForHint(f.path))
+			// Keep one concrete example and the path on every summary.
+			// Repeating long ranges or -C directories can cost more than the diff.
+			if summaries == 0 {
+				fmt.Fprintf(&out, "%s [summary only — run '%s -- %s' for this file or substitute another path below]\n", header, opts.Hint, quotePathForHint(f.path))
+			} else {
+				fmt.Fprintf(&out, "%s [summary only]\n", header)
+			}
+			summaries++
 			totalLinesWritten++
 			continue
 		}
@@ -281,13 +186,7 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 
 		var fileLines []string
 		for _, h := range f.hunks {
-			var subHunks []diffHunk
-			if opts.PreserveContext {
-				subHunks = []diffHunk{h}
-			} else {
-				subHunks = tightenHunkValid(h, cfg.ContextLines)
-			}
-			for _, sh := range subHunks {
+			for _, sh := range tightenHunkValid(h, cfg.ContextLines) {
 				fileLines = append(fileLines, sh.header)
 				fileLines = append(fileLines, sh.lines...)
 			}
@@ -316,23 +215,32 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 		}
 		if limit < len(fileLines) {
 			truncated := len(fileLines) - limit
-			fmt.Fprintf(&out, "[... +%d lines truncated in %s — run 'git diff -- %s']\n",
-				truncated, f.path, quoteForHint(f.path))
+			fmt.Fprintf(&out, "[... +%d lines truncated in %s — run '%s -- %s']\n",
+				truncated, f.path, opts.Hint, quotePathForHint(f.path))
 			totalLinesWritten++
 		}
 	}
 
 	if len(omittedNoisy) > 0 {
-		fmt.Fprintf(&out, "[hasugit: omitted %d noisy file(s): %s — run 'git diff -- <file>' to inspect]\n",
-			len(omittedNoisy), strings.Join(omittedNoisy, ", "))
+		fmt.Fprintf(&out, "[hasugit: omitted %d noisy file(s): %s — run '%s -- %s' to inspect]\n",
+			len(omittedNoisy), strings.Join(omittedNoisy, ", "), opts.Hint, strings.Join(omittedPaths, " "))
 	}
 
 	return Result{Stdout: out.String()}
 }
 
+func quotePathForHint(p string) string {
+	if strings.ContainsAny(p, ":*?[") {
+		p = ":(literal)" + p
+	}
+	return quoteForHint(p)
+}
+
 func quoteForHint(p string) string {
-	if strings.ContainsAny(p, " \t'\"") {
-		return fmt.Sprintf("%q", p)
+	for _, c := range p {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._/@+-~^", c)) {
+			return "'" + strings.ReplaceAll(p, "'", "'\\''") + "'"
+		}
 	}
 	return p
 }
@@ -378,8 +286,7 @@ func parseUnifiedDiff(raw string) []diffFile {
 	}
 
 	for _, line := range lines {
-		// Trim trailing \r only for metadata inspection; keep original `line`
-		// intact so CRLF file content survives unified patch output.
+		// Ignore a trailing CR when matching metadata.
 		clean := strings.TrimSuffix(line, "\r")
 
 		if strings.HasPrefix(clean, "diff --git ") {
@@ -387,10 +294,9 @@ func parseUnifiedDiff(raw string) []diffFile {
 			oldP, newP, isPrefixed := parseDiffGitHeader(clean)
 			prefixed = isPrefixed
 			cur = &diffFile{
-				path:      newP,
-				oldPath:   oldP,
-				status:    "M",
-				rawHeader: []string{line},
+				path:    newP,
+				oldPath: oldP,
+				status:  "M",
 			}
 			continue
 		}
@@ -401,18 +307,22 @@ func parseUnifiedDiff(raw string) []diffFile {
 		// Once marked binary, all remaining lines until the next `diff --git`
 		// belong to the binary patch header/body.
 		if cur.isBinary {
-			cur.rawHeader = append(cur.rawHeader, line)
 			continue
 		}
 
 		// File metadata lines before the first hunk.
 		if curHunk == nil && !strings.HasPrefix(clean, "@@ ") {
-			cur.rawHeader = append(cur.rawHeader, line)
 			switch {
 			case strings.HasPrefix(clean, "new file mode"):
 				cur.status = "A"
+				cur.modes = append(cur.modes, clean)
 			case strings.HasPrefix(clean, "deleted file mode"):
 				cur.status = "D"
+				cur.modes = append(cur.modes, clean)
+			case strings.HasPrefix(clean, "old mode "), strings.HasPrefix(clean, "new mode "):
+				cur.modes = append(cur.modes, clean)
+			case strings.HasPrefix(clean, "index ") && (strings.HasSuffix(clean, " 120000") || strings.HasSuffix(clean, " 160000")):
+				cur.modes = append(cur.modes, "mode "+clean[len(clean)-6:])
 			case strings.HasPrefix(clean, "rename from "):
 				cur.status = "R"
 				cur.oldPath = unquoteCPath(strings.TrimPrefix(clean, "rename from "))
@@ -461,7 +371,6 @@ func parseUnifiedDiff(raw string) []diffFile {
 				cur.deleted++
 			}
 			curHunk.lines = append(curHunk.lines, line)
-			cur.rawLines++
 		}
 	}
 

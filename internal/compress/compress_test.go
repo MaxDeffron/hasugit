@@ -188,32 +188,18 @@ index 3333333..4444444 100644
 		ExitCode:  0,
 		Config:    cfg,
 	})
-	if !strings.Contains(res.Stdout, "diff --git a/src/a.txt b/src/a.txt\n") ||
-		!strings.Contains(res.Stdout, "--- a/src/a.txt\n+++ b/src/a.txt\n") {
-		t.Fatalf("expected valid unified headers in stdout, got:\n%s", res.Stdout)
+	if res.Stdout != raw {
+		t.Fatal("unified diff changed")
 	}
-	if strings.Contains(res.Stdout, "package-lock.json") || strings.Contains(res.Stdout, "[hasugit:") {
-		t.Fatalf("unified stdout must stay pure valid patch without noise/notes, got:\n%s", res.Stdout)
-	}
-	if !strings.Contains(res.Notes, "omitted 1 noisy file(s): package-lock.json") {
-		t.Fatalf("expected omission notice in stderr Notes, got:\n%s", res.Notes)
-	}
-	// Tightening splits the single hunk into two mathematically valid sub-hunks!
-	if !strings.Contains(res.Stdout, "@@ -1,3 +1,3 @@\n") || !strings.Contains(res.Stdout, "@@ -7,3 +7,3 @@\n") {
-		t.Fatalf("expected two valid split sub-hunks, got:\n%s", res.Stdout)
-	}
-
-	// 2. Compact config + explicit --patch flag forces unified valid patch
-	cfgCompact := config.Default()
-	resPatch := ApplyWithOptions(Options{
-		Subcmd:    "diff",
-		SubArgs:   []string{"--patch"},
-		RawStdout: raw,
-		ExitCode:  0,
-		Config:    cfgCompact,
-	})
-	if !strings.Contains(resPatch.Stdout, "diff --git a/src/a.txt b/src/a.txt\n") {
-		t.Fatalf("expected --patch to preserve unified diff headers, got:\n%s", resPatch.Stdout)
+	cfg = config.Default()
+	cfg.MaxDiffLines = 1
+	cfg.ContextLines = 0
+	for _, cmd := range []string{"diff", "show", "log"} {
+		for _, flag := range []string{"-u", "-p", "-pU3", "--patch", "--binary", "--full-index", "-U1", "--submodule=log"} {
+			if got := Apply(cmd, []string{flag}, raw, 0, cfg); got != raw {
+				t.Errorf("%s %s changed patch bytes", cmd, flag)
+			}
+		}
 	}
 }
 
@@ -381,5 +367,48 @@ func TestCompressStderrCollapsesCRLFWarnings(t *testing.T) {
 	errRaw := "fatal: not a git repository\nhint: run git init\n"
 	if CompressStderr(errRaw, 128) != errRaw {
 		t.Fatalf("expected error stderr untouched on non-zero exit")
+	}
+}
+
+func TestReviewPreservesEvidence(t *testing.T) {
+	cfg := config.Default()
+	raw := "diff --git a/tool b/tool\nold mode 100644\nnew mode 100755\ndiff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+target\n"
+	got := CompressDiff(raw, cfg, nil)
+	for _, part := range []string{"old mode 100644", "new mode 100755", "120000", "+target"} {
+		if !strings.Contains(got, part) {
+			t.Fatalf("missing %q in %s", part, got)
+		}
+	}
+	for _, args := range [][]string{{"HEAD:draft.patch"}, {":draft.patch"}, {"HEAD", "HEAD^"}, {"deadbeef"}} {
+		for _, blob := range []string{raw, "commit example\nAuthor: example\n\n    title\n\n" + raw} {
+			if Apply("show", args, blob, 0, cfg) != blob {
+				t.Errorf("show %v changed content", args)
+			}
+		}
+	}
+	merge := "On branch main\nAll conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n"
+	if got := CompressStatus(merge); !strings.Contains(got, "still merging") || strings.Contains(got, "clean") {
+		t.Fatal(got)
+	}
+}
+
+func TestReviewHintsKeepOriginalSelection(t *testing.T) {
+	cfg := config.Default()
+	raw := "diff --git a/package-lock.json b/package-lock.json\n--- a/package-lock.json\n+++ b/package-lock.json\n@@ -0,0 +1,100 @@\n" + strings.Repeat("+dependency\n", 100)
+	for _, cmd := range []string{"diff --staged", "diff --cached", "diff HEAD^..HEAD", "diff HEAD^ HEAD", "show HEAD"} {
+		args := strings.Fields(cmd)
+		input := raw
+		if args[0] == "show" {
+			input = "commit 12345678\nAuthor: example\n\n    title\n\n" + raw
+		}
+		want := "git --raw " + cmd + " -- package-lock.json"
+		if got := Apply(args[0], args[1:], input, 0, cfg); !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+	cfg.MaxFileLines = 1
+	cfg.IgnorePatterns = nil
+	if got := Apply("diff", []string{"--staged"}, raw, 0, cfg); !strings.Contains(got, "git --raw diff --staged -- package-lock.json") {
+		t.Fatal(got)
 	}
 }

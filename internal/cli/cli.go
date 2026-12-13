@@ -18,7 +18,7 @@ import (
 	"github.com/MaxDeffron/hasugit/internal/realgit"
 )
 
-const Version = "0.2.1"
+const Version = "0.2.2"
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -108,6 +108,9 @@ Bypass in any project:
 
 func cmdInit(args []string) int {
 	cwd, err := os.Getwd()
+	if err == nil {
+		cwd, err = filepath.EvalSymlinks(cwd)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hgit init: %v\n", err)
 		return 1
@@ -174,7 +177,29 @@ func cmdInit(args []string) int {
 	shadowDir := config.ShadowGitDir(cwd)
 	alreadyHadShadow := config.IsShadowRepo(shadowDir)
 	_, realCommonDir, hasRealGit := resolveRealGitDirs(cwd)
-
+	if !hasRealGit {
+		if parent := filepath.Dir(cwd); parent != cwd {
+			if _, _, found, err := config.Find(parent); found || err != nil {
+				fmt.Fprintln(os.Stderr, "hgit init: cannot initialize inside another HasuGit project without a separate Git worktree")
+				return 1
+			}
+		}
+		// A parent repository would stage our metadata from its root.
+		if _, err := os.Lstat(filepath.Join(cwd, ".git")); !os.IsNotExist(err) ||
+			realgit.Run(realGit, cwd, "rev-parse", "--git-dir").ExitCode == 0 {
+			fmt.Fprintln(os.Stderr, "hgit init: run from the root of a valid Git worktree")
+			return 1
+		}
+	} else {
+		if err := ensureGitExclude(realCommonDir, config.ExcludeEntries()); err != nil {
+			fmt.Fprintf(os.Stderr, "hgit init: cannot protect metadata: %v\n", err)
+			return 1
+		}
+		if err := checkMetadataIgnored(realGit, cwd, filepath.Join(cwd, ".git")); err != nil {
+			fmt.Fprintf(os.Stderr, "hgit init: %v\n", err)
+			return 1
+		}
+	}
 	if cfg.Mode == config.ModeShadow {
 		if err := initShadowRepo(realGit, cwd, shadowDir, hasRealGit && seedFromGit); err != nil {
 			fmt.Fprintf(os.Stderr, "hgit init: failed to initialize shadow repo: %v\n", err)
@@ -185,10 +210,6 @@ func cmdInit(args []string) int {
 			fmt.Fprintf(os.Stderr, "hgit init: %v\n", err)
 			return 1
 		}
-	}
-
-	if hasRealGit {
-		_ = ensureGitExclude(realCommonDir, config.ExcludeEntries())
 	}
 
 	if err := config.Save(cwd, cfg); err != nil {
@@ -339,6 +360,10 @@ func cmdCheckpoint(args []string) int {
 		return 1
 	}
 
+	if err := checkMetadataIgnored(realGit, rootDir, shadowDir); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit checkpoint: %v\n", err)
+		return 1
+	}
 	msg := strings.TrimSpace(strings.Join(args, " "))
 	if msg == "" {
 		msg = "checkpoint " + time.Now().Format("2006-01-02 15:04:05")
@@ -386,6 +411,10 @@ func cmdRollback(args []string) int {
 		fmt.Fprintf(os.Stderr, "hgit rollback: invalid target %q: %v\n", ref, err)
 		return 1
 	}
+	if err := checkMetadataIgnored(realGit, rootDir, shadowDir); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit rollback: %v\n", err)
+		return 1
+	}
 	backupRef, err := saveRollbackBackup(realGit, rootDir, shadowDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hgit rollback: safety backup failed, skipping reset: %v\n", err)
@@ -393,6 +422,10 @@ func cmdRollback(args []string) int {
 	}
 	fmt.Printf("Saved pre-rollback snapshot at %s\n", backupRef)
 
+	if err := checkRollbackPaths(realGit, rootDir, shadowDir, target); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit rollback: skipping reset: %v\n", err)
+		return 1
+	}
 	res := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "--work-tree="+rootDir, "reset", "--hard", target)
 	if res.ExitCode != 0 {
 		if res.Stdout != "" {
