@@ -3,9 +3,8 @@
 package realgit
 
 import (
-	"bytes"
+	"debug/buildinfo"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -92,20 +91,11 @@ func Resolve() (string, error) {
 	return "", errors.New("could not locate the real git executable (set HASUGIT_REAL_GIT)")
 }
 
-var goBuildIDMarker = []byte("\xff Go build ID: \"")
-
-// IsGoBinary reports whether the file looks like a Go-built executable.
-// The Go linker places the build ID at the very start of the text segment
-// for ELF, Mach-O and PE, so a 64 KiB prefix read is enough and cheap.
+// IsGoBinary reports whether the file is a Go-built executable across ELF
+// (Linux), Mach-O (macOS), and PE (Windows), including stripped `-s -w` builds.
 func IsGoBinary(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	buf := make([]byte, 64*1024)
-	n, _ := io.ReadFull(f, buf)
-	return bytes.Contains(buf[:n], goBuildIDMarker)
+	_, err := buildinfo.ReadFile(path)
+	return err == nil
 }
 
 func isExecutableFile(path string) bool {
