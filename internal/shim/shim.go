@@ -210,6 +210,11 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 	outStderr := rawStderr
 	if doCompress && !compress.PreserveOutput(subcmd, subArgs, cfg) {
 		cwd, _ := os.Getwd()
+		// Compare physical paths on both sides. Windows can spell the
+		// current directory differently from its resolved long path.
+		if cwd != startDir {
+			cwd, _ = filepath.EvalSymlinks(cwd)
+		}
 		res := compress.ApplyWithOptions(compress.Options{
 			Subcmd:     subcmd,
 			SubArgs:    subArgs,

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCheckpointAndRollback(t *testing.T) {
@@ -18,6 +19,32 @@ func TestCheckpointAndRollback(t *testing.T) {
 		run(hgit, "init")
 		return
 	}
+
+	t.Run("checkpoint detects same-size edits at index timestamp", func(t *testing.T) {
+		dir, run, _, write := fixture(t)
+		run(shim, "config", "core.trustctime", "false")
+		run(shim, "config", "core.checkStat", "minimal")
+		// Model a filesystem with coarse timestamps. The original index
+		// and both versions of the file share the same modification time.
+		stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+		touch := func(path string) {
+			t.Helper()
+			if err := os.Chtimes(filepath.Join(dir, path), stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("data", "prior\n")
+		touch("data")
+		run(shim, "add", "data")
+		run(shim, "commit", "-qm", "prior")
+		touch(".hasu-git/index")
+		write("data", "after\n")
+		touch("data")
+		run(hgit, "cp", "same size")
+		if run(shim, "show", "HEAD:data") != "after" {
+			t.Fatal("checkpoint missed same-size edit")
+		}
+	})
 
 	t.Run("checkpoint preserves partial staging", func(t *testing.T) {
 		_, run, reject, write := fixture(t)

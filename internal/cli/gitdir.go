@@ -474,6 +474,12 @@ func copyFileAtomic(src, dst string) error {
 		os.Remove(tmpName)
 		return err
 	}
+	// Git rechecks same-size edits whose mtime matches the index. A fresh
+	// timestamp on a private index copy makes those edits look unchanged.
+	if err := os.Chtimes(tmpName, info.ModTime(), info.ModTime()); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
 	_ = os.Chmod(tmpName, info.Mode())
 	if err := os.Rename(tmpName, dst); err != nil {
 		// On Windows, Rename over an existing file can occasionally fail if locked;
