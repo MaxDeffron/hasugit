@@ -64,6 +64,21 @@ func TestStatusFilenamesAreNotBanners(t *testing.T) {
 	}
 }
 
+func TestStatusAdviceAndTrailersAreNotFiles(t *testing.T) {
+	raw := "On branch main\nChanges not staged for commit:\n" +
+		"  (commit or discard the untracked or modified content in submodules)\n" +
+		"\tmodified:   lib (new commits, modified content)\n\tmodified:   still merging.txt\n"
+	if got := CompressStatus(raw); got != "branch: main\nmodified(2): M lib (new commits, modified content), M still merging.txt\n" {
+		t.Fatalf("wrong modified paths: %s", got)
+	}
+	for _, input := range []string{raw, "On branch main\nnothing to commit, working tree clean\n"} {
+		input += "Your stash currently has 1 entry\n"
+		if got := CompressStatus(input); got != input {
+			t.Fatalf("status.showStash output was altered: %s", got)
+		}
+	}
+}
+
 func TestCompressDiffFiltersLockfileAndTightensContext(t *testing.T) {
 	raw := `diff --git a/package-lock.json b/package-lock.json
 index 1111111..2222222 100644
@@ -212,6 +227,7 @@ func TestParseDiffGitPathsSpacesQuotesAndRenames(t *testing.T) {
 		{`diff --git a/dir b/file.txt b/dir b/file.txt`, "dir b/file.txt", "dir b/file.txt"},
 		{`diff --git "a/caf\303\251 \"1\".txt" "b/caf\303\251 \"1\".txt"`, `café "1".txt`, `café "1".txt`},
 		{`diff --git src/app.go src/app.go`, "src/app.go", "src/app.go"},
+		{`diff --git "a/caf\303\251.txt" "a/caf\303\251.txt"`, "a/café.txt", "a/café.txt"},
 	}
 	for _, tc := range cases {
 		gotOld, gotNew := parseDiffGitPaths(tc.line)

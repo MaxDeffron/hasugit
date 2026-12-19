@@ -137,6 +137,29 @@ func Run(args []string) int {
 		execArgs = append(execArgs, parsed.subArgs...)
 	}
 
+	if parsed.subcmd == "stash" {
+		// Stash cleans up internally, without going through the shim again.
+		// Check before Git creates the stash or removes any files.
+		cleanup, all := stashCleanup(parsed.subArgs)
+		if all {
+			fmt.Fprintln(os.Stderr, "hasugit: blocked git stash --all because it can remove .hasu-git and .hasugit.json. Use git stash push -u to leave ignored files in place.")
+			return 2
+		}
+		if cleanup {
+			// Even a plain stash resets staged paths. An ignore negation
+			// or git add -f may have put our metadata in the index.
+			// Keep the same global Git arguments, including -C and --git-dir.
+			n := len(execArgs) - len(parsed.subArgs) - 1
+			for _, path := range []string{shadowDir + "/", filepath.Join(rootDir, config.ConfigFileName)} {
+				check := append(execArgs[:n:n], "check-ignore", "-q", "--", path)
+				if realgit.Run(realGit, "", check...).ExitCode != 0 {
+					fmt.Fprintf(os.Stderr, "hasugit: blocked git stash. Cannot confirm %s is ignored. Check the index, .gitignore and info/exclude.\n", path)
+					return 2
+				}
+			}
+		}
+	}
+
 	// Interactive or binary/streaming commands bypass buffering, while still
 	// respecting shadow-repo routing computed above!
 	if isInteractive(parsed.subcmd, parsed.subArgs) || isStreaming(parsed.subcmd) {
@@ -168,7 +191,6 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 	cmd.Stderr = &stderrBuf
 
 	err := cmd.Run()
-	elapsedMs := time.Since(start).Milliseconds()
 
 	exitCode := 0
 	if err != nil {
@@ -188,6 +210,11 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 	outStderr := rawStderr
 	if doCompress && !compress.PreserveOutput(subcmd, subArgs, cfg) {
 		cwd, _ := os.Getwd()
+		// Compare physical paths on both sides. Windows can spell the
+		// current directory differently from its resolved long path.
+		if cwd != startDir {
+			cwd, _ = filepath.EvalSymlinks(cwd)
+		}
 		res := compress.ApplyWithOptions(compress.Options{
 			Subcmd:     subcmd,
 			SubArgs:    subArgs,
@@ -200,6 +227,17 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 		})
 		outStdout = res.Stdout
 		outStderr = compress.CompressStderr(rawStderr, exitCode)
+		if res.HasPathHints && startDir != rootDir {
+			// A relative diff can display a path identical to a different
+			// file at the project root. Only query config when the compact
+			// output would actually tell the user to rerun from that root.
+			n := len(execArgs) - len(subArgs) - 1
+			check := append(execArgs[:n:n], "config", "--bool", "--get", "diff.relative")
+			relative := realgit.Run(realGit, "", check...)
+			if relative.ExitCode != 1 && (relative.ExitCode != 0 || strings.TrimSpace(relative.Stdout) != "false") {
+				outStdout, outStderr = rawStdout, rawStderr
+			}
+		}
 	}
 
 	if len(outStdout) > 0 {
@@ -211,7 +249,7 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 
 	rawCombined := rawStdout + rawStderr
 	outCombined := outStdout + outStderr
-	ev := metrics.MakeEvent(string(cfg.Mode), subcmd, subArgs, exitCode, rawCombined, outCombined, elapsedMs)
+	ev := metrics.MakeEvent(string(cfg.Mode), subcmd, subArgs, exitCode, rawCombined, outCombined, time.Since(start).Milliseconds())
 	_ = metrics.Record(shadowDir, ev)
 
 	return exitCode
@@ -359,6 +397,41 @@ func isInteractive(subcmd string, subArgs []string) bool {
 func envTrue(name string) bool {
 	v := strings.TrimSpace(strings.ToLower(os.Getenv(name)))
 	return v == "1" || v == "true" || v == "yes"
+}
+
+// Only stash push (the default) and save reset the stashed files. Accept
+// clustered short options and Git's long-option abbreviations. A message
+// or pathspec file can itself be named "--", "-a" or "--all".
+func stashCleanup(args []string) (cleanup, all bool) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "show", "list", "drop", "apply", "pop", "branch", "clear", "create", "store", "export", "import":
+			return false, false
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return true, false
+		case strings.HasPrefix(a, "--"):
+			switch {
+			case strings.HasPrefix("--all", a):
+				return true, true
+			case strings.HasPrefix("--message", a), strings.HasPrefix("--pathspec-from-file", a):
+				i++
+			}
+		case strings.HasPrefix(a, "-"):
+			flags, msg, hasMessage := strings.Cut(a[1:], "m")
+			if strings.Contains(flags, "a") {
+				return true, true
+			}
+			if hasMessage && msg == "" {
+				i++
+			}
+		}
+	}
+	return true, false
 }
 
 // Git clean accepts clustered short flags and -e consumes its argument.

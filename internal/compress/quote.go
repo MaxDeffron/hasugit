@@ -97,6 +97,9 @@ func parseDiffGitHeader(line string) (oldPath, newPath string, prefixed bool) {
 		right := after
 		if tok2, _, ok2 := readQuotedToken(after); ok2 {
 			right = unquoteCPath(tok2)
+			if tok == tok2 {
+				return right, right, false // diff.noprefix, including paths under a/ or b/
+			}
 		}
 		return strip(unquoteCPath(tok)), strip(right), true
 	}

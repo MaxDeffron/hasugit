@@ -27,7 +27,8 @@ type Options struct {
 
 // Result is the output of ApplyWithOptions.
 type Result struct {
-	Stdout string
+	Stdout       string
+	HasPathHints bool
 }
 
 // Apply is the concise helper for callers and tests that do not need subdir
@@ -127,6 +128,11 @@ func PreserveOutput(subcmd string, args []string, cfg config.Config) bool {
 			if filepath.IsAbs(a) || strings.HasPrefix(filepath.ToSlash(a), "../") || strings.ContainsAny(a, ":*?[") {
 				return true
 			}
+			// A directory selection such as "." cannot be replayed as a
+			// revision before "--" in a per-file recovery command.
+			if p := filepath.Clean(a); p == "." || p == ".." {
+				return true
+			}
 		}
 	case "log":
 		for _, a := range args {
@@ -160,7 +166,7 @@ func hasMachineOrCustomFormatFlag(subcmd string, args []string) bool {
 			return true
 		}
 		if subcmd == "status" {
-			if strings.HasPrefix(a, "--ignored") || a == "--short" || a == "-v" || a == "--verbose" ||
+			if strings.HasPrefix(a, "--ignored") || a == "--show-stash" || a == "--short" || a == "-v" || a == "--verbose" ||
 				(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "sv")) {
 				return true
 			}
@@ -216,19 +222,19 @@ func extractExplicitPaths(args []string, startDir, rootDir string) map[string]bo
 		if a == "--" {
 			break
 		}
-		if strings.HasPrefix(a, "-") || strings.Contains(a, "..") {
+		if strings.HasPrefix(a, "-") {
 			continue
 		}
-		// Positional arg before "--": treat as explicit path if it looks like
-		// a path (has separator or dot) or exists on disk in startDir.
-		if strings.Contains(a, "/") || strings.Contains(a, `\`) || strings.Contains(a, ".") {
-			addPath(a)
-			continue
-		}
+		// A real filename can contain ".." and a symlink may be dangling.
+		// Check both before assuming this argument is a revision range.
 		if startDir != "" {
-			if _, err := os.Stat(filepath.Join(startDir, a)); err == nil {
+			if _, err := os.Lstat(filepath.Join(startDir, a)); err == nil {
 				addPath(a)
+				continue
 			}
+		}
+		if !strings.Contains(a, "..") && strings.ContainsAny(a, `/\.`) {
+			addPath(a)
 		}
 	}
 	return paths
