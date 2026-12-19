@@ -25,8 +25,8 @@ Use Linux or WSL and Git 2.43.0 to reproduce the original setup. The script buil
 work=$(mktemp -d)
 mkdir "$work/base"
 git archive v0.2.3 | tar -x -C "$work/base"
-(cd "$work/base" && go build -o "$work/hgit-023" ./cmd/hgit)
-go build -o "$work/hgit-dev" ./cmd/hgit
+(cd "$work/base" && go build -buildvcs=false -o "$work/hgit-023" ./cmd/hgit)
+go build -buildvcs=false -o "$work/hgit-dev" ./cmd/hgit
 python3 -B benchmarks/parcel/replay.py "$work/hgit-023" "$work/hgit-dev"
 ```
 
@@ -56,7 +56,7 @@ Use Linux or WSL with a filesystem supporting executable bits and symlinks. The 
 ```bash
 work=$(mktemp -d)
 git archive v0.2.2 | tar -x -C "$work"
-(cd "$work" && go build -o "$work/hgit" ./cmd/hgit)
+(cd "$work" && go build -buildvcs=false -o "$work/hgit" ./cmd/hgit)
 python3 benchmarks/parcel/fixture.py "$work/hgit"
 ```
 

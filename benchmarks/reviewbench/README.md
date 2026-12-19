@@ -58,8 +58,8 @@ Use Linux or WSL with `/usr/bin/git` and Python 3.9+. The first run downloads th
 work=$(mktemp -d)
 mkdir "$work/base"
 git archive v0.2.3 | tar -x -C "$work/base"
-(cd "$work/base" && go build -o "$work/hgit-023" ./cmd/hgit)
-go build -o "$work/hgit-dev" ./cmd/hgit
+(cd "$work/base" && go build -buildvcs=false -o "$work/hgit-023" ./cmd/hgit)
+go build -buildvcs=false -o "$work/hgit-dev" ./cmd/hgit
 python3 -B benchmarks/reviewbench/measure.py "$work/cache" "$work/hgit-023" "$work/hgit-dev" --fetch
 ```
 
