@@ -21,7 +21,7 @@ modified(3): M src/cli.js, M src/filter.js, M package-lock.json
 untracked(1): test/export.test.js
 ```
 
-[Compare the full output](#before--after) · [Choose a mode](#operating-modes) · [See measured savings](#controlled-ab-benchmark)
+[Compare the full output](#before--after) · [Choose a mode](#operating-modes) · [See measured savings](#controlled-ab-benchmark) · [Read the design notes](docs/architecture.md)
 
 **Shadow mode shares your working files.** Commits go into `.hasu-git/` and the shim blocks `git push` by default. Edits and rollbacks change files on disk. Use a separate Git worktree when you need a separate copy of those files. For shorter output with your existing Git history, use `hgit init --mode compress-only`.
 
@@ -196,6 +196,26 @@ The group shares the displayed hunks. The files can differ outside the displayed
 
 Use `git diff -- eu.ini` to see the original Git patch for one member. To keep individual compact headers throughout a project, set `"group_repeated_edits": false` in `.hasugit.json`. Existing projects inherit grouping when using the development build. The published v0.2.3 binary still prints individual headers.
 
+### Finding changes in v0.3.0-dev
+
+When a broad diff reaches its line limit, HasuGit lists the remaining files. For a modified file, `@-30` means the first edit deletes line 30 in the old file. `@+10` means it adds line 10 in the new file. A hunk count tells you when there are several sections to inspect.
+
+```text
+[hasugit: summary only for 2 files — read selected paths together, e.g. 'git --raw diff --cached -- src/menu.go src/view.go']
+  M src/menu.go (+2/-2) @-30
+  M src/view.go (+12/-8) @+10 [3 hunks]
+```
+
+Keep the original revisions and options when requesting details. For example, `git --raw diff --cached -- src/menu.go src/view.go` retrieves both staged patches in one call. Use `git --raw diff --cached` to review everything staged.
+
+Compact `git log` and `git show HEAD` also display the author's name in brackets. The author field omits email addresses. Use `git log --format='%h %an <%ae> %s'` for exact attribution.
+
+### Tracking follow-up reads in v0.3.0-dev
+
+`hgit doctor` reads this project's local metrics and suggests where you might reduce repeated reads. `hgit stats --json` includes the same counts under `efficiency`. For example, a compact diff followed by `git --raw diff` on the same changes counts as a broad reread. A request for `git diff -- src/menu.go` counts as a targeted read. These counts can overlap.
+
+The shim records command arguments (up to 160 characters), sizes, estimates and read fingerprints in `.hasu-git/metrics.jsonl`. Arguments may include sensitive paths or commit messages. Keep the log private. `hgit stats --reset` clears it. [See how matches and estimates work](docs/architecture.md#local-measurements).
+
 ---
 
 ## CLI Reference
@@ -214,6 +234,7 @@ Use `git diff -- eu.ini` to see the original Git patch for one member. To keep i
 | `hgit promote` | Preview working-tree changes against real `.git` (`status --short` + `diff --stat`) and print the squash command. |
 | `hgit promote --squash -m "<msg>" [--dry-run] [--include-worktree]` | Commit the clean shadow tree to real Git, then archive the old shadow HEAD and sync to the new commit. `--include-worktree` also includes unstaged changes and non-ignored untracked files. |
 | `hgit stats [--json] [--reset]` | Display or reset local metrics from `.hasu-git/metrics.jsonl`. |
+| `hgit doctor [--json]` | Report repeated reads, full rereads and calls that increased estimated tokens. Read-only, available in v0.3.0-dev. |
 | `hgit shim install [--dir <path>]` | Copy the `hgit` binary into `<path>` as `git` (`git.exe` on Windows). |
 | `hgit shim env [--dir <path>]` | Print shell commands to prepend the shim directory to `PATH`. |
 | `hgit version` / `hgit help` | Print version or usage summary. |
@@ -292,6 +313,10 @@ The development build generates the following `.hasugit.json` with `hgit init`.
 
 ## Controlled A/B Benchmark
 
+On [25 public PRs from ReviewBench](benchmarks/reviewbench/README.md), the median reduction in first-diff tokens was **72.5%** for v0.3.0-dev against Git. All 735 path names appeared in the output, including 576 files with summaries only. All 125 checks of explicit Git output matched byte for byte.
+
+Follow-up reads changed the picture. On [one Pika PR](benchmarks/reviewbench/README.md#pika-review), all 12 reviewers answered six code questions correctly. Across two trials per condition, v0.3.0-dev delivered **4.2% more** Git output tokens than plain Git at Low effort and **37.6% fewer** at High. Both Low reviewers requested the whole diff again. These numbers describe one task and exclude model reasoning and other session costs.
+
 On the [Parcel review benchmark](benchmarks/parcel/README.md), v0.3.0-dev showed all 98 unfiltered files without truncation in 141 lines. Two filtered files needed one targeted read. All four fresh Sol reviews across v0.2.3 and v0.3.0-dev identified the 20 planted defects. Including follow-up calls, Git output fell by 81.1% for Low and 9.5% for High against v0.2.3. Each condition had one run on the same synthetic change.
 
 In a [100-file code review pilot](benchmarks/parcel/README.md) on v0.2.2, all four reviewers found 20 of 20 planted defects. The first compact diff used 70% fewer tokens. After follow-up reads, total Git output ranged from 5.6% less to 24% more than the corresponding plain-output run. Each condition had one run.
@@ -329,6 +354,8 @@ The original report also listed 48.9% for total tokens delivered. The published 
 ## In development for v0.3.0
 
 - Compact review groups consecutive repeated edits and lists every member path. Filtered summaries keep mode changes, both sides of renames and binary markers.
+- Large diff summaries show the first edit, flag multiple hunks and give a command for reading selected files together. Compact log and show headers preserve author names.
+- `hgit doctor` and `hgit stats` track targeted reads, repeated output and full rereads after compact reviews.
 - Hunk lines retain carriage returns. Quoted paths containing spaces keep their correct names, and Git's original diff is used for paths that cannot be printed safely.
 
 ## Changes in v0.2.3
@@ -358,7 +385,7 @@ The original report also listed 48.9% for total tokens delivered. The published 
 
 ## Honest Tradeoffs & Limitations
 
-- **Token counts are a heuristic:** `hgit stats` uses a deterministic, dependency-free lexical estimator, not a model-specific BPE tokenizer (`tiktoken`, Claude, Gemini). Trust the relative raw-vs-delivered percentage, not the absolute count as an invoice figure.
+- **Token estimates** — `hgit stats` uses a dependency-free lexical estimate. The size and even the direction of the measured savings can change with a model-specific tokenizer. The report compares the same Git calls before and after compression. An agent using plain Git may choose different calls.
 - **Interactive output** — Use `git --raw <command>` to inspect full Git output while retaining shadow routing. Use `git --real <command>` only when you intend to access the real repository.
 - **Buffered output for compressed subcommands:** Compressed subcommands (`status`, `diff`, `show`, `log`, `commit`) buffer output in memory before writing, so streaming and interactive pagers only apply on passthrough commands and inactive folders.
 - **Shared working tree in `shadow` mode:** `.hasu-git/` isolates Git metadata and history, not a second copy of your files on disk. `hgit rollback` (or `git reset --hard`) modifies files in your working tree — only `hgit rollback` creates a HasuGit backup first. Ignored, untracked files are outside the snapshot.
