@@ -333,7 +333,7 @@ Date:   Sat Nov 28 10:00:00 2026 +0500
     init: seed repository
 `
 	got := CompressLog(raw, 1, false)
-	if !strings.Contains(got, "1234567 2026-11-29 (HEAD -> main) feat: add tag filtering") {
+	if !strings.Contains(got, "1234567 2026-11-29 (HEAD -> main) [Alice] feat: add tag filtering") {
 		t.Fatalf("unexpected compressed log:\n%s", got)
 	}
 	if !strings.Contains(got, "[hasugit: showing 1 of 2 commits") {
@@ -341,7 +341,7 @@ Date:   Sat Nov 28 10:00:00 2026 +0500
 	}
 
 	gotAll := CompressLog(raw, 1, true)
-	if !strings.Contains(gotAll, "fedcba0 2026-11-28 (tag: v0.1.0, origin/main) init: seed repository") {
+	if !strings.Contains(gotAll, "fedcba0 2026-11-28 (tag: v0.1.0, origin/main) [Alice] init: seed repository") {
 		t.Fatalf("expected refs/tags preserved on non-HEAD commits, got:\n%s", gotAll)
 	}
 }
@@ -405,6 +405,24 @@ func TestReviewPreservesEvidence(t *testing.T) {
 	merge := "On branch main\nAll conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n"
 	if got := CompressStatus(merge); !strings.Contains(got, "still merging") || strings.Contains(got, "clean") {
 		t.Fatal(got)
+	}
+}
+
+func TestReviewFilteredMetadata(t *testing.T) {
+	raw := "diff --git a/dist/run b/dist/run\nold mode 100644\nnew mode 100755\n" +
+		"diff --git a/dist/link b/dist/link\nindex abc..def 120000\n@@ -1 +1 @@\n-a\n+b\n" +
+		"diff --git a/dist/module b/dist/module\nindex abc..def 160000\n@@ -1 +1 @@\n-Subproject commit abc\n+Subproject commit def\n" +
+		"diff --git a/icon b/dist/icon\nrename from icon\nrename to dist/icon\nBinary files a/icon and b/dist/icon differ\n"
+	out := CompressDiff(raw, config.Default(), nil)
+	for _, want := range []string{"omitted 4 noisy", "dist/run (+0/-0) [old mode 100644, new mode 100755]",
+		"dist/link (+1/-1) [mode 120000]", "dist/module (+1/-1) [mode 160000]",
+		"R icon -> dist/icon (+0/-0) [binary]", "git --raw diff -- dist/run dist/link dist/module icon dist/icon"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %s", want, out)
+		}
+	}
+	if strings.Contains(out, "Subproject commit") {
+		t.Fatalf("ignored hunk leaked into summary: %s", out)
 	}
 }
 

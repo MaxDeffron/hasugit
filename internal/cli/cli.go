@@ -18,7 +18,7 @@ import (
 	"github.com/MaxDeffron/hasugit/internal/realgit"
 )
 
-const Version = "0.2.3"
+const Version = "0.3.0"
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -61,8 +61,8 @@ func Run(args []string) int {
 		return cmdRollback(args[1:])
 	case "promote":
 		return cmdPromote(args[1:])
-	case "stats":
-		return cmdStats(args[1:])
+	case "stats", "doctor":
+		return cmdMetrics(args[0], args[1:])
 	case "shim":
 		return cmdShim(args[1:])
 	default:
@@ -93,7 +93,9 @@ Usage:
       Preview changes, or commit the clean shadow HEAD tree into real .git.
       --include-worktree opts into all files picked up by real git add -A.
   hgit stats [--json] [--reset]
-      Show local metrology (bytes/chars/tokens saved per git subcommand).
+      Show local Git output savings and read patterns, or reset the metrics.
+  hgit doctor [--json]
+      Check local metrics for repeated reads and opportunities to reduce Git output.
   hgit shim install [--dir <path>]
       Install the transparent 'git' shim binary in an isolated shim folder.
   hgit shim env [--dir <path>]
@@ -316,6 +318,9 @@ func cmdStatus() int {
 	fmt.Printf("Root:      %s\n", rootDir)
 	fmt.Printf("Mode:      %s\n", cfg.Mode)
 	fmt.Printf("Format:    %s\n", cfg.DiffFormat)
+	if cfg.DiffFormat == config.DiffCompact {
+		fmt.Printf("Grouping:  %t\n", cfg.GroupRepeatedEdits)
+	}
 	fmt.Printf("Real git:  %s\n", realGit)
 	fmt.Printf("Limits:    context=%d, max_diff_lines=%d, max_file_lines=%d, max_log=%d\n",
 		cfg.ContextLines, cfg.MaxDiffLines, cfg.MaxFileLines, cfg.MaxLogEntries)
@@ -493,25 +498,33 @@ func cmdRollback(args []string) int {
 	return 0
 }
 
-func cmdStats(args []string) int {
+func cmdMetrics(command string, args []string) int {
 	asJSON := false
 	doReset := false
 	for _, a := range args {
-		switch a {
-		case "--json":
+		switch {
+		case a == "--json" && !asJSON:
 			asJSON = true
-		case "--reset":
+		case a == "--reset" && command == "stats" && !doReset:
 			doReset = true
 		default:
-			fmt.Fprintf(os.Stderr, "hgit stats: unknown flag %q\n", a)
+			fmt.Fprintf(os.Stderr, "hgit %s: unexpected argument %q\n", command, a)
 			return 1
 		}
 	}
 
-	cwd, _ := os.Getwd()
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit %s: %v\n", command, err)
+		return 1
+	}
 	rootDir, _, found, err := config.Find(cwd)
-	if err != nil || !found {
-		fmt.Fprintf(os.Stderr, "hgit stats: no %s found in current directory tree\n", config.ConfigFileName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit %s: %v\n", command, err)
+		return 1
+	}
+	if !found {
+		fmt.Fprintf(os.Stderr, "hgit %s: no %s found in current directory tree\n", command, config.ConfigFileName)
 		return 1
 	}
 	shadowDir := config.ShadowGitDir(rootDir)
@@ -527,17 +540,26 @@ func cmdStats(args []string) int {
 
 	events, err := metrics.LoadAll(shadowDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "hgit stats: %v\n", err)
+		fmt.Fprintf(os.Stderr, "hgit %s: %v\n", command, err)
 		return 1
 	}
 	sum := metrics.Summarize(events)
+	var report any = sum
+	if command == "doctor" {
+		report = metrics.Diagnose(sum)
+	}
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(sum)
-		return 0
+		if err := enc.Encode(report); err != nil {
+			fmt.Fprintf(os.Stderr, "hgit %s: %v\n", command, err)
+			return 1
+		}
+	} else if command == "doctor" {
+		fmt.Print(report)
+	} else {
+		fmt.Print(metrics.FormatTable(sum))
 	}
-	fmt.Print(metrics.FormatTable(sum))
 	return 0
 }
 

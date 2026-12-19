@@ -3,7 +3,13 @@ package compress
 import (
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+func printableText(name string) bool {
+	return utf8.ValidString(name) && strings.IndexFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) < 0
+}
 
 // unquoteCPath decodes a git C-style quoted path ("a/t\303\251st \"x\".txt").
 // If s is not quoted it is returned unchanged.
@@ -132,11 +138,9 @@ func parseDiffGitHeader(line string) (oldPath, newPath string, prefixed bool) {
 // parseMarkerPath parses the path from a `--- a/x` / `+++ b/x` line value.
 // Returns "" for /dev/null.
 func parseMarkerPath(v string, prefixed bool) string {
-	if !strings.HasPrefix(v, `"`) {
-		if i := strings.IndexByte(v, '\t'); i >= 0 {
-			v = v[:i] // trailing tab some tools add after names with spaces
-		}
-	}
+	// Git can append a tab even after a quoted path containing spaces.
+	// A tab in the name itself is escaped inside the quotes.
+	v, _, _ = strings.Cut(v, "\t")
 	v = unquoteCPath(v)
 	if v == "/dev/null" {
 		return ""

@@ -2,16 +2,18 @@ package compress
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type logEntry struct {
-	hash    string
-	refs    string
-	date    string
-	merge   string
-	subject string
+	hash       string
+	refs       string
+	date       string
+	merge      string
+	authorLine string
+	subject    string
 }
 
 // CompressLog turns default multi-line `git log` output into compact 1-line
@@ -56,6 +58,7 @@ func CompressLog(raw string, maxEntries int, hasExplicitLimit bool) string {
 				continue
 			}
 			if strings.HasPrefix(line, "Author:") {
+				cur.authorLine = line
 				continue
 			}
 			if strings.HasPrefix(line, "Date:") {
@@ -99,6 +102,9 @@ func CompressLog(raw string, maxEntries int, hasExplicitLimit bool) string {
 		if e.merge != "" {
 			parts = append(parts, "("+e.merge+")")
 		}
+		if author := compactAuthor(e.authorLine); author != "" {
+			parts = append(parts, author)
+		}
 		if e.subject != "" {
 			parts = append(parts, e.subject)
 		}
@@ -109,6 +115,28 @@ func CompressLog(raw string, maxEntries int, hasExplicitLimit bool) string {
 		fmt.Fprintf(&b, "[hasugit: showing %d of %d commits — pass -n <count> for more]\n", limit, len(entries))
 	}
 	return b.String()
+}
+
+// compactAuthor keeps Git's display name. Some commits also use an email
+// address as the name, so dropping the angle-bracketed address alone is
+// insufficient. Leave handles such as @alice intact.
+func compactAuthor(line string) string {
+	name, _, _ := strings.Cut(strings.TrimPrefix(line, "Author:"), "<")
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	if strings.Contains(name, "@") {
+		for _, word := range strings.Fields(name) {
+			if strings.Contains(strings.TrimPrefix(word, "@"), "@") {
+				return ""
+			}
+		}
+	}
+	if !printableText(name) {
+		name = strconv.Quote(name)
+	}
+	return "[" + name + "]"
 }
 
 func compactDate(raw string) string {

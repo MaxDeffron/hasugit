@@ -30,6 +30,9 @@ type Event struct {
 	SavedBytes       int    `json:"saved_bytes"`
 	SavedTokens      int    `json:"saved_tokens"`
 	DurationMs       int64  `json:"duration_ms"`
+	Delivery         string `json:"delivery,omitempty"`
+	ReviewScope      string `json:"review_scope,omitempty"`
+	ReadID           string `json:"read_id,omitempty"`
 }
 
 type CommandStats struct {
@@ -55,6 +58,7 @@ type Summary struct {
 	SavedPercent     float64                 `json:"saved_percent"`
 	TotalDurationMs  int64                   `json:"total_duration_ms"`
 	ByCommand        map[string]CommandStats `json:"by_command"`
+	Efficiency       Efficiency              `json:"efficiency"`
 }
 
 // EstimateTokens is a deterministic, dependency-free lexical heuristic that
@@ -130,7 +134,37 @@ func MetricsPath(shadowDir string) string {
 	return filepath.Join(shadowDir, MetricsFileName)
 }
 
+// Check both local metadata entries. Even removing a plain file can affect
+// another project when .hasu-git itself is a symlink.
+func checkMetricsPath(shadowDir string) error {
+	dir, err := os.Lstat(shadowDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !dir.IsDir() {
+		return fmt.Errorf("expected a local directory at %q", shadowDir)
+	}
+	path := MetricsPath(shadowDir)
+	file, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !file.Mode().IsRegular() {
+		return fmt.Errorf("expected a regular file at %q", path)
+	}
+	return nil
+}
+
 func Record(shadowDir string, ev Event) error {
+	if err := checkMetricsPath(shadowDir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(shadowDir, 0o755); err != nil {
 		return err
 	}
@@ -192,6 +226,9 @@ func MakeEvent(mode, subcmd string, args []string, exitCode int, raw, compressed
 }
 
 func LoadAll(shadowDir string) ([]Event, error) {
+	if err := checkMetricsPath(shadowDir); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(MetricsPath(shadowDir))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -219,9 +256,11 @@ func LoadAll(shadowDir string) ([]Event, error) {
 
 func Summarize(events []Event) Summary {
 	s := Summary{
-		ByCommand: make(map[string]CommandStats),
+		ByCommand:  make(map[string]CommandStats),
+		Efficiency: Efficiency{Note: efficiencyNote},
 	}
-	for _, ev := range events {
+	for i, ev := range events {
+		s.Efficiency.observe(events, i)
 		s.TotalCalls++
 		s.RawBytes += ev.RawBytes
 		s.CompressedBytes += ev.CompressedBytes
@@ -275,10 +314,14 @@ func FormatTable(s Summary) string {
 				k, cs.Count, cs.RawTokens, cs.CompressedTokens, cs.SavedTokens, cs.SavedPercent)
 		}
 	}
+	fmt.Fprint(&b, s.Efficiency.format())
 	return b.String()
 }
 
 func Reset(shadowDir string) error {
+	if err := checkMetricsPath(shadowDir); err != nil {
+		return err
+	}
 	err := os.Remove(MetricsPath(shadowDir))
 	if os.IsNotExist(err) {
 		return nil

@@ -1,5 +1,6 @@
 ﻿bin/
 dist/
+/release/
 assets-raw/
 .hasu-git/
 .hasugit.json

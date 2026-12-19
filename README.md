@@ -1,81 +1,140 @@
-<p align="center">
-  <img src="assets/social-preview.png" alt="HasuGit — Shadow Git sandbox and token-saving git shim for AI coding agents" width="100%">
-</p>
+<a href="assets/hasu-mascot.jpg"><img align="right" src="assets/hasu-mascot.jpg" width="35%" alt="Hasu, the HasuGit mascot, reviewing a Git history with her two dogs and cat"></a>
 
-<p align="center">
-  <a href="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml"><img src="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.22+">
-  <img src="https://img.shields.io/badge/Dependencies-0%20(stdlib%20only)-2ea44f" alt="Zero Dependencies">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f48fb1" alt="MIT License"></a>
-</p>
+# HasuGit
 
-# HasuGit (`hgit`)
+[![CI](https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MaxDeffron/hasugit?color=d65e93)](https://github.com/MaxDeffron/hasugit/releases/latest)
+[![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![MIT](https://img.shields.io/badge/license-MIT-58c9ba)](LICENSE)
 
-HasuGit lets a coding agent make local checkpoint commits while you review the final changes for your real branch. It also shortens Git output in projects where you enable it. One Go binary, no daemon or telemetry. MIT licensed.
+**Local checkpoints and compact Git diffs for coding agents.**
 
-For example, a plain `git status` with three edits and one new file becomes:
+Let your agent commit drafts locally. Review the changes, then squash the work you approve into one commit on your branch.
 
-```text
-branch: main
-modified(3): M src/cli.js, M src/filter.js, M package-lock.json
-untracked(1): test/export.test.js
+HasuGit (`hgit`) works with your existing Git in projects you enable. It ships as one Go executable with no daemon, external Go dependencies or telemetry.
+
+[Install](#quickstart) · [Example](#repeated-edits) · [Benchmarks](#controlled-ab-benchmark) · [Design](docs/architecture.md)
+
+## What's new in v0.3.0
+
+- **Spot the exception.** When several files have identical edits, HasuGit lists all their paths and shows the shared change once. A different edit gets its own entry.
+- **Read selected files together.** Large diffs show where changes start and how to get full patches in one command. Compact `git log` and `git show` retain author names.
+- **Find expensive rereads.** `hgit doctor` reports how often a compact review was followed by a full read.
+
+Across [25 public pull requests](benchmarks/reviewbench/README.md), the median reduction in Git output tokens was **72.5%** for the first diff. Across [three of those PRs](benchmarks/reviewbench/README.md#three-more-reviews), reviewers used **9.3% fewer** Git output tokens in total after follow-up reads. On FastImage, both reviewers read the entire patch again and used **26.1% more** than with Git.
+
+## Quickstart
+
+Install Git first. Choose a ready-to-run program below or [install with Go](#install-with-go). Windows and WSL use separate executables.
+
+### Download a ready-to-run program
+
+Choose the file for your system from [GitHub Releases](https://github.com/MaxDeffron/hasugit/releases/tag/v0.3.0). Each download is the program itself. You can run it without installing Go.
+
+| System | Download |
+| --- | --- |
+| Windows on Intel or AMD | [hgit-windows-amd64.exe](https://github.com/MaxDeffron/hasugit/releases/download/v0.3.0/hgit-windows-amd64.exe) |
+| Linux or WSL on Intel or AMD | [hgit-linux-amd64](https://github.com/MaxDeffron/hasugit/releases/download/v0.3.0/hgit-linux-amd64) |
+| Linux or WSL on ARM64 | [hgit-linux-arm64](https://github.com/MaxDeffron/hasugit/releases/download/v0.3.0/hgit-linux-arm64) |
+| macOS on Apple silicon | [hgit-darwin-arm64](https://github.com/MaxDeffron/hasugit/releases/download/v0.3.0/hgit-darwin-arm64) |
+| macOS on Intel | [hgit-darwin-amd64](https://github.com/MaxDeffron/hasugit/releases/download/v0.3.0/hgit-darwin-amd64) |
+
+<details>
+<summary>Verify a download before running it</summary>
+
+The five programs and `checksums.txt` for v0.3.0 have a [GitHub build attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations). Use an authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) to check the repository, workflow and tag. Replace the filename with the file you downloaded.
+
+```sh
+gh attestation verify hgit-windows-amd64.exe --repo MaxDeffron/hasugit --signer-workflow MaxDeffron/hasugit/.github/workflows/release.yml --source-ref refs/tags/v0.3.0
 ```
 
-[Compare the full output](#before--after) · [Choose a mode](#operating-modes) · [See measured savings](#controlled-ab-benchmark)
+You can also compare the file's SHA-256 digest with [checksums.txt](https://github.com/MaxDeffron/hasugit/releases/download/v0.3.0/checksums.txt). Use `Get-FileHash` in PowerShell, `sha256sum` on Linux or `shasum -a 256` on macOS. The attestation verifies the build's origin. Windows publisher signing and Apple notarization are separate.
 
-**Shadow mode shares your working files.** Commits go into `.hasu-git/` and the shim blocks `git push` by default. Edits and rollbacks change files on disk. Use a separate Git worktree when you need a separate copy of those files. For shorter output with your existing Git history, use `hgit init --mode compress-only`.
+</details>
 
----
+Move the download to a dedicated directory such as `~/Tools/HasuGit`. Rename the file to `hgit.exe` on Windows or `hgit` on Linux and macOS. Open a terminal in that directory. These commands enable the shim for this shell session.
 
-## 30-Second Quickstart
-
-> **Upgrade to [v0.2.3](https://github.com/MaxDeffron/hasugit/releases/tag/v0.2.3)** to protect shadow history and staged changes. Update both `hgit` and the `git` shim. Check that `hgit version` reports `0.2.3` and that your shell uses the updated shim. [Read the release notes](#changes-in-v023).
->
-> **Until you upgrade, avoid `git stash --all` and `git stash -a` in HasuGit projects.** On v0.2.2 Git can remove the shadow history and configuration, and later commands may go to real Git. Keep independent backups of important work.
-
-The [release workflow](.github/workflows/release.yml) publishes binaries and `checksums.txt` to [GitHub Releases](https://github.com/MaxDeffron/hasugit/releases). The `bin/` and `dist/` paths below are local build outputs. The repository tracks source code and build scripts.
-
-### Install via Go (any OS, Go 1.22+)
-
-```bash
-go install github.com/MaxDeffron/hasugit/cmd/hgit@v0.2.3
-hgit shim install
-hgit shim env
-```
-
-Run the PATH command printed by `hgit shim env` in your shell. Then enter the root of a Git worktree or a standalone project, run `hgit init` and check `git status`.
-
-### Windows (PowerShell, no admin required)
+**Windows PowerShell**
 
 ```powershell
-# From the repository root, build with Go or use a local bin\hgit.exe.
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-# (If Windows ExecutionPolicy is Restricted/AllSigned, opt in with -AllowLocalScripts so profile.ps1 can load)
-
-# Open a NEW PowerShell tab, cd into a project, and opt in
-hgit init
-git status
+.\hgit.exe version
+.\hgit.exe shim install
+$env:Path = "$PWD\shim;$PWD;$env:Path"
 ```
 
-### Linux / WSL / macOS
+**Linux, WSL or macOS**
 
 ```bash
-# From the repository root, build with Go or use a local dist/<os>-<arch>/hgit.
-bash ./scripts/install.sh
-
-# Open a NEW terminal tab (or source ~/.bashrc / ~/.zshrc), cd into a project, and opt in
-hgit init
-git status
+chmod +x ./hgit
+./hgit version
+./hgit shim install
+export PATH="$PWD/shim:$PWD:$PATH"
 ```
+
+The shim is a copy of HasuGit called `git`. It forwards commands to your installed Git and looks for a project that has opted in. [Choose a project](#choose-a-project) in the same terminal.
+
+### Install with Go
+
+With Go 1.22+ and the Go binary directory on your PATH, run the following commands.
+
+```bash
+go install github.com/MaxDeffron/hasugit/cmd/hgit@v0.3.0
+hgit shim install
+```
+
+Run the PATH command printed by `hgit shim install`. Use `hgit shim env` to print it again.
+
+<details>
+<summary>Install from a checkout and activate the shim in future shells</summary>
+
+From the HasuGit source directory, use the installer for your system. The scripts build from source when Go is available. They can also use the local outputs described in [Building from source](#building-from-source--contributing).
+
+**Windows PowerShell**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+**Linux, WSL or macOS**
+
+```bash
+bash ./scripts/install.sh
+```
+
+Open a new terminal after installation. The Windows installer updates the current user's PowerShell profile. The Unix installer updates the shell startup file.
+
+</details>
+
+### Choose a project
+
+Start at the root of a Git worktree. Choose one setup command.
+
+| Goal | Command | Where commits go |
+| --- | --- | --- |
+| Keep agent checkpoints separate | `hgit init` | Local shadow history in `.hasu-git/` |
+| Shorten output only | `hgit init --mode compress-only` | Your existing Git branch |
+
+**Shadow mode shares your working files.** Edits and rollbacks change files on disk. Give independent writers separate Git worktrees. The shim blocks `git push` by default in shadow mode.
+
+Run `hgit status` to check the active mode, then start your agent from this terminal. Use `git --raw diff` to see the full patch in the active repository. Use `git --real diff` to see what your real branch sees. [Compare all three modes](#operating-modes).
+
+> **Upgrading?** Update both `hgit` and the shim. Check that `hgit version` reports `0.3.0`. On v0.2.2 and earlier, avoid `git stash --all` and `git stash -a` because they can remove local history and configuration. [See the v0.2.3 safety fixes](#changes-in-v023).
 
 ### Review and promote
 
-After the agent has committed its work in shadow mode, review both the shadow status and the changes that real Git sees.
+After the agent has committed its work in shadow mode, check the shadow history and the changes that real Git sees.
 
 ```bash
 git status
+git log -5
+git --real status
 hgit promote
 hgit promote --squash --dry-run
+```
+
+When the preview matches the changes you want on your real branch, create the commit.
+
+```bash
 hgit promote --squash -m "feat: add csv"
 ```
 
@@ -101,7 +160,7 @@ agent / shell runs:  git <args>
         ▼                                   ▼
    real system git                 mode == "shadow"?
    (execve on Unix;                ├─ yes: inject --git-dir=<root>/.hasu-git
-    zero overhead)                 │       --work-tree=<root>, block `push`
+    no capture)                    │       --work-tree=<root>, block `push`
                                    └─ no : run against real .git
                                             │
                                    machine flag / non-zero exit / diff --cc?
@@ -176,6 +235,46 @@ untracked(1): test/export.test.js
 
 For a complete export, use `git diff --binary`. For text patches, use `git diff --patch`. These requests and `"diff_format": "unified"` pass Git output through unchanged, including lockfiles, full context and large files. Use `git --raw diff HEAD^ HEAD -- path` to inspect a specific change in the active repository.
 
+### Repeated edits
+
+HasuGit groups three or more consecutive modified files when their complete compact hunks match. For example, a rollout that changes three labels and one timeout might look like this.
+
+```text
+=== 3 modified files (+1/-1 each) [identical compact hunks] ===
+  eu.ini, jp.ini, uk.ini
+@@ -1 +1 @@
+-label=Parcel
++label=Parcel 2.4
+=== M us.ini (+1/-1) ===
+@@ -1 +1 @@
+-timeout=30
++timeout=3
+```
+
+The group shares the displayed hunks. The files can differ outside the displayed context. HasuGit compares coordinates, context, whitespace and line endings before applying line limits. A different edit ends the group. The path list and shared hunks must fit in full. File mode changes, renames, copies, symlinks, submodules and binary changes stay separate.
+
+Use `git diff -- eu.ini` to see the original Git patch for one member. To keep individual compact headers throughout a project, set `"group_repeated_edits": false` in `.hasugit.json`. Existing projects inherit grouping when upgraded to v0.3.0.
+
+### Finding changes in large diffs
+
+When a broad diff reaches its line limit, HasuGit lists the remaining files. For a modified file, `@-30` means the first edit deletes line 30 in the old file. `@+10` means it adds line 10 in the new file. A hunk count tells you when there are several sections to inspect.
+
+```text
+[hasugit: summary only for 2 files — read selected paths together, e.g. 'git --raw diff --cached -- src/menu.go src/view.go']
+  M src/menu.go (+2/-2) @-30
+  M src/view.go (+12/-8) @+10 [3 hunks]
+```
+
+Keep the original revisions and options when requesting details. For example, `git --raw diff --cached -- src/menu.go src/view.go` retrieves both staged patches in one call. Use `git --raw diff --cached` to review everything staged.
+
+Compact `git log` and `git show HEAD` also display the author's name in brackets. The author field omits email addresses. Use `git log --format='%h %an <%ae> %s'` for exact attribution.
+
+### Tracking follow-up reads
+
+`hgit doctor` reads this project's local metrics and suggests where you might reduce repeated reads. `hgit stats --json` includes the same counts under `efficiency`. For example, a compact diff followed by `git --raw diff` on the same changes counts as a broad reread. A request for `git diff -- src/menu.go` counts as a targeted read. These counts can overlap.
+
+The shim records command arguments (up to 160 characters), sizes, estimates and read fingerprints in `.hasu-git/metrics.jsonl`. Arguments may include sensitive paths or commit messages. Keep the log private. `hgit stats --reset` clears it. [See how matches and estimates work](docs/architecture.md#local-measurements).
+
 ---
 
 ## CLI Reference
@@ -194,6 +293,7 @@ For a complete export, use `git diff --binary`. For text patches, use `git diff 
 | `hgit promote` | Preview working-tree changes against real `.git` (`status --short` + `diff --stat`) and print the squash command. |
 | `hgit promote --squash -m "<msg>" [--dry-run] [--include-worktree]` | Commit the clean shadow tree to real Git, then archive the old shadow HEAD and sync to the new commit. `--include-worktree` also includes unstaged changes and non-ignored untracked files. |
 | `hgit stats [--json] [--reset]` | Display or reset local metrics from `.hasu-git/metrics.jsonl`. |
+| `hgit doctor [--json]` | Report repeated reads, full rereads and calls that increased estimated tokens. Read-only. |
 | `hgit shim install [--dir <path>]` | Copy the `hgit` binary into `<path>` as `git` (`git.exe` on Windows). |
 | `hgit shim env [--dir <path>]` | Print shell commands to prepend the shim directory to `PATH`. |
 | `hgit version` / `hgit help` | Print version or usage summary. |
@@ -214,13 +314,14 @@ For a complete export, use `git diff --binary`. For text patches, use `git diff 
 <details>
 <summary>Show the default configuration and field descriptions</summary>
 
-Default `.hasugit.json` generated by `hgit init`:
+HasuGit generates the following `.hasugit.json` with `hgit init`.
 
 ```json
 {
   "enabled": true,
   "mode": "shadow",
   "diff_format": "compact",
+  "group_repeated_edits": true,
   "context_lines": 1,
   "max_diff_lines": 180,
   "max_file_lines": 90,
@@ -242,6 +343,7 @@ Default `.hasugit.json` generated by `hgit init`:
 | `enabled` | `true` | Master per-directory switch (`hgit on` / `hgit off`). |
 | `mode` | `"shadow"` | `"shadow"`, `"compress-only"`, or `"passthrough-log"`. |
 | `diff_format` | `"compact"` | `"compact"` (review summaries) or `"unified"` (original Git diff and show output). |
+| `group_repeated_edits` | `true` | Show matching compact hunks once for consecutive files in broad `diff` and `show` reviews. |
 | `context_lines` | `1` | Diff context lines when `-U<N>` / `--unified=N` / `-W` is not explicitly passed. |
 | `max_diff_lines` | `180` | Compact review line budget (`0` = unlimited). Additional files have summaries with a shared example for retrieving a full patch. |
 | `max_file_lines` | `90` | Per-file line cap inside multi-file diffs (`0` = unlimited). Ignored when a path is explicitly requested. |
@@ -270,7 +372,21 @@ Default `.hasugit.json` generated by `hgit init`:
 
 ## Controlled A/B Benchmark
 
-In a [100-file code review pilot](benchmarks/parcel/README.md) on v0.2.2, all four reviewers found 20 of 20 planted defects. The first compact diff used 70% fewer tokens. After follow-up reads, total Git output ranged from 5.6% less to 24% more than the corresponding plain-output run. Each condition had one run.
+We measured Git output with the `o200k_base` tokenizer during v0.3.0 development. Each experiment answers a different question. The results exclude prompts, model reasoning, tool wrappers and billing effects.
+
+| Experiment | What we measured | Result |
+| --- | --- | --- |
+| [25 public PRs](benchmarks/reviewbench/README.md) | First diff against Git | Median reduction of 72.5%. All 735 paths appeared, including 576 with summaries only. All 125 checks of explicit output matched Git byte for byte. |
+| [JavaScript, Java and Ruby](benchmarks/reviewbench/README.md#three-more-reviews) | Git output including follow-ups across three PRs | 40,656 tokens in 13 calls versus 44,839 in 7 calls for Git. All 18 reviewers answered six questions correctly. |
+| [Pika](benchmarks/reviewbench/README.md#pika-review) | Follow-up reads at two reasoning settings on one PR | 4.2% more tokens than Git at Low and 37.6% fewer at High. All 12 reviewers answered six questions correctly. |
+| [Parcel](benchmarks/parcel/README.md) | Finding 20 planted defects across 100 files | All four reviewers found all 20. Output fell by 81.1% at Low and 9.5% at High versus v0.2.3. |
+
+The public PRs contained no runs of identical compact edits. Parcel had five such groups. With one or two trials per condition, these results cover the examples above. Running the [replay script](benchmarks/reviewbench/measure.py) measures the cost of recorded reads. A new blind review is needed to measure which reads an agent chooses.
+
+<details>
+<summary>Earlier experiments with v0.2.2 and older builds</summary>
+
+In a [100-file code review pilot](benchmarks/parcel/README.md) on v0.2.2, all four reviewers found 20 of 20 planted defects. After follow-up reads, total Git output ranged from 5.6% less to 24% more than the corresponding plain-output run.
 
 ### Same Git commands, with and without compression
 
@@ -285,8 +401,7 @@ In one local Python task on commit `4369fc4`, the agent ran 11 Git commands. We 
 
 A separate agent using ordinary Git ran nine commands and received 1,973 Git tokens. The agents chose different commands and wrote different code. The difference between those runs cannot establish how much compression saves across a full session.
 
-<details>
-<summary>Earlier Node.js experiment</summary>
+### Earlier Node.js experiment
 
 We ran a single controlled A/B experiment (**n = 1 per arm**, so treat these numbers as indicative rather than a universal guarantee) on a 3-phase software engineering task in a Node.js CLI repository (`taskledger`): feature implementation, lockfile/minified-fixture refresh, and a multi-commit `git diff` self-review. Both arms received identical prompts and acceptance criteria; the control arm ran `passthrough-log` (unmodified git output) and the treatment arm ran `shadow` mode.
 
@@ -323,13 +438,13 @@ The original report also listed 48.9% for total tokens delivered. The published 
 - **Cleanup** — In enabled projects the shim blocks direct destructive `git clean -x`, `-X` and negated exclude patterns. Dry runs remain available. Direct system Git, `--real`, disabled shims, aliases and external tools can still delete local history.
 - **Local excludes** — New shadow repositories inherit the real repository’s `info/exclude` at creation. Later changes to these files are independent. Review both before saving local drafts.
 - **Repository selection:** An invalid configuration or missing shadow repository stops ordinary shadow commands. Inspect the project before reinitializing. Management commands such as `rollback` and `promote` reject inherited repository overrides including `GIT_INDEX_FILE` and `GIT_DIR`.
-- **Zero-overhead Unix passthrough:** On Linux and macOS, passthrough invocations replace the shim process via `execve`, preserving TTY behavior, exit codes, and signals identically to calling real `git` directly.
+- **Unix passthrough** — On Linux and macOS, passthrough invocations replace the shim process via `execve`, preserving TTY behavior, exit codes, and signals identically to calling real `git` directly.
 
 ---
 
 ## Honest Tradeoffs & Limitations
 
-- **Token counts are a heuristic:** `hgit stats` uses a deterministic, dependency-free lexical estimator, not a model-specific BPE tokenizer (`tiktoken`, Claude, Gemini). Trust the relative raw-vs-delivered percentage, not the absolute count as an invoice figure.
+- **Token estimates** — `hgit stats` uses a dependency-free lexical estimate. The size and even the direction of the measured savings can change with a model-specific tokenizer. The report compares the same Git calls before and after compression. An agent using plain Git may choose different calls.
 - **Interactive output** — Use `git --raw <command>` to inspect full Git output while retaining shadow routing. Use `git --real <command>` only when you intend to access the real repository.
 - **Buffered output for compressed subcommands:** Compressed subcommands (`status`, `diff`, `show`, `log`, `commit`) buffer output in memory before writing, so streaming and interactive pagers only apply on passthrough commands and inactive folders.
 - **Shared working tree in `shadow` mode:** `.hasu-git/` isolates Git metadata and history, not a second copy of your files on disk. `hgit rollback` (or `git reset --hard`) modifies files in your working tree — only `hgit rollback` creates a HasuGit backup first. Ignored, untracked files are outside the snapshot.
@@ -339,6 +454,10 @@ The original report also listed 48.9% for total tokens delivered. The published 
 ---
 
 ## Uninstall
+
+For a standalone download, close any terminals using the temporary PATH and remove the downloaded program and the shim it installed. For a Go install, remove `hgit` and its `shim/git` copy from your Go binary directory. Keep your system Git installation.
+
+If you used an installer script, run the matching command from the source directory.
 
 **Windows (PowerShell):**
 ```powershell
@@ -350,7 +469,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Uninstall
 bash ./scripts/install.sh --uninstall
 ```
 
-Uninstall removes the installed `hgit` binary, the `git` shim, the User `PATH` entry (Windows), and the `# >>> hasugit >>>` profile/rc blocks. Per-project `.hasugit.json` and `.hasu-git/` directories are intentionally left untouched so no shadow history is silently deleted; remove them manually in any project you are done with.
+The installer scripts remove the installed `hgit` binary, the `git` shim, the User `PATH` entry (Windows), and the `# >>> hasugit >>>` profile/rc blocks. Per-project `.hasugit.json` and `.hasu-git/` directories are intentionally left untouched so no shadow history is silently deleted; remove them manually in any project you are done with.
 
 ---
 
@@ -359,7 +478,7 @@ Uninstall removes the installed `hgit` binary, the `git` shim, the User `PATH` e
 <details>
 <summary>Why Go?</summary>
 
-- **Negligible overhead:** The shim adds ~1–3 ms of startup latency, which is noise next to `git`'s own process startup and filesystem I/O (and on Unix, passthrough calls `execve` immediately).
+- **Startup** — The shim starts a compiled executable for each call. The [benchmark](benchmarks/reviewbench/README.md#reproduce) reports local wall times, including startup.
 - **Trivial cross-compilation:** `CGO_ENABLED=0` produces static binaries for Windows, Linux (`amd64`/`arm64`), and macOS (`amd64`/`arm64`) from a single machine with no cross-linkers or SDK setup.
 - **Stdlib-only auditability:** `go.mod` has zero external dependencies. A `git` shim sits in front of every repo you touch; keeping the whole codebase small, plain Go stdlib makes it quick to audit from top to bottom.
 
