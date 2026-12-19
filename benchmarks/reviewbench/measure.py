@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.request
 
-from pika import replay
+from reviews import TRACES, replay
 
 
 GIT = "/usr/bin/git"
@@ -146,8 +146,8 @@ def main(args, root):
         total += count
         label = f"{task['nwo']}#{task['pr_number']}"
         print(label, count, *(v["size"] for v in row.values()), flush=True)
-        if label == "superhighfives/pika#200":
-            replay(commands, lambda *cmd: run(repo, env, *cmd), encode)
+        if label in TRACES:
+            replay(label, commands, lambda *cmd: run(repo, env, *cmd), encode)
     print(f"{len(rows)} PRs, {total} paths, {len(rows) * 5} Git parity checks passed")
     for name in commands:
         totals = {key: sum(r[name][key] for r in rows) for key in rows[0][name] if key != "ms"}

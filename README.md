@@ -315,7 +315,9 @@ The development build generates the following `.hasugit.json` with `hgit init`.
 
 On [25 public PRs from ReviewBench](benchmarks/reviewbench/README.md), the median reduction in first-diff tokens was **72.5%** for v0.3.0-dev against Git. All 735 path names appeared in the output, including 576 files with summaries only. All 125 checks of explicit Git output matched byte for byte.
 
-Follow-up reads changed the picture. On [one Pika PR](benchmarks/reviewbench/README.md#pika-review), all 12 reviewers answered six code questions correctly. Across two trials per condition, v0.3.0-dev delivered **4.2% more** Git output tokens than plain Git at Low effort and **37.6% fewer** at High. Both Low reviewers requested the whole diff again. These numbers describe one task and exclude model reasoning and other session costs.
+Follow-up reads changed the picture. Across [three additional PRs](benchmarks/reviewbench/README.md#three-more-reviews), v0.3.0-dev delivered **9.3% fewer** Git output tokens than Git, with 13 calls versus 7. Both FastImage reviewers requested the full diff again, spending **26.1% more** than Git on that PR. All 18 reviewers answered six questions correctly. Each condition had one run per PR.
+
+In a separate [Pika exercise](benchmarks/reviewbench/README.md#pika-review), all 12 reviewers answered six questions correctly. Across two trials per condition, v0.3.0-dev delivered **4.2% more** Git output tokens than Git at Low effort and **37.6% fewer** at High. These exercises measure guided code reading and exclude model reasoning and other session costs.
 
 On the [Parcel review benchmark](benchmarks/parcel/README.md), v0.3.0-dev showed all 98 unfiltered files without truncation in 141 lines. Two filtered files needed one targeted read. All four fresh Sol reviews across v0.2.3 and v0.3.0-dev identified the 20 planted defects. Including follow-up calls, Git output fell by 81.1% for Low and 9.5% for High against v0.2.3. Each condition had one run on the same synthetic change.
 

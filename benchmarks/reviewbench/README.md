@@ -1,6 +1,6 @@
 # Git output on public pull requests
 
-We used the [25 PRs in the pinned ReviewBench test split](https://github.com/review-bench/ReviewBench/blob/5aab619cf8521b648027c8741e4a907f2e3e5825/corpus/test/test.json) as a source of real diffs. We measured the opening diff on every PR and ran a separate reading exercise on one PR. ReviewBench's official defect detection metric was outside this experiment.
+We used the [25 PRs in the pinned ReviewBench test split](https://github.com/review-bench/ReviewBench/blob/5aab619cf8521b648027c8741e4a907f2e3e5825/corpus/test/test.json) as a source of real diffs. We measured the opening diff on every PR and ran 30 guided reading trials across four PRs. ReviewBench's official defect detection metric was outside this experiment.
 
 ## Opening diff
 
@@ -50,6 +50,56 @@ Each reviewer started with `./g diff pr-base...pr-head` and a 20,000-token tool 
 
 We counted the original command sequences by replaying each call and checking the exit status and combined output length against its recorded values. The questions concern code behavior. They do not measure unprompted bug discovery. With just one task and two trials per condition, the results cannot establish an effort ranking or general savings. Tokens exclude prompts, reasoning, tool wrappers, answers and billing effects.
 
+## Three more reviews
+
+We selected three more PRs with different languages and changes that fit in one 20,000-token tool response. We used the Pika protocol with one fresh Sol reviewer per condition per PR. Each reviewer answered six questions and supplied source paths. All 18 scored 6/6. Each cell gives Git calls and output tokens, including follow-up reads.
+
+| PR | Effort | Git | v0.2.3 | v0.3.0-dev | Token change vs. Git |
+|---|---|---:|---:|---:|---:|
+| [node-postgres #3650](https://github.com/brianc/node-postgres/pull/3650) | Low | 1 / 5,341 | 2 / 2,823 | 2 / 7,075 | +32.5% |
+| node-postgres | High | 1 / 5,341 | 2 / 2,823 | 2 / 2,833 | −47.0% |
+| [AddressMe #152](https://github.com/AY2526S2-CS2103T-W14-3/tp/pull/152) | Low | 1 / 9,116 | 2 / 11,213 | 2 / 4,667 | −48.8% |
+| AddressMe | High | 2 / 10,515 | 3 / 12,612 | 3 / 7,757 | −26.2% |
+| [FastImage #165](https://github.com/sdsykes/fastimage/pull/165) | Low | 1 / 7,263 | 2 / 9,134 | 2 / 9,162 | +26.1% |
+| FastImage | High | 1 / 7,263 | 2 / 9,134 | 2 / 9,162 | +26.1% |
+| **Total** | Both | **7 / 44,839** | **13 / 47,739** | **13 / 40,656** | **−9.3%** |
+
+In the development trials, reviewers who selected paths on AddressMe and node-postgres High used fewer tokens than Git. The other three reviewers requested the entire patch again and used more. The aggregate depends on these choices. We report Pika separately because it had twice as many trials per condition.
+
+We recorded command arguments, exit codes, byte counts and SHA-256 digests of the combined output for these three tasks. The candidate was built from `8461dfc`. We replayed the reads after the pre-PR fixes and verified the output byte for byte. The original reviewers saw the earlier build. One AddressMe reviewer used the shim's `--raw` flag for a targeted read as well as for a full reread. Both calls count.
+
+<details>
+<summary>Code behavior checked in each task</summary>
+
+**node-postgres** covered six details of diagnostics in JavaScript.
+
+1. The pool helper traces when `hasSubscribers` is undefined because it tests for an explicit false.
+2. The connect snapshot includes total, idle, waiting and maximum counts. A client's prior pool use determines reuse.
+3. A falsy release error becomes undefined.
+4. Tracing a query requires both tracing enabled and a callback. Otherwise the client calls `enqueue()` directly.
+5. The query context carries text, name and row mode. A truthy result adds row count and command.
+6. The client helper registers `pg:query` and `pg:connection` with `tracingChannel`.
+
+**AddressMe** covered six details of Java planner notes.
+
+1. The command calls the model's `setNote` and declares itself state-mutating.
+2. The address book uses a `LinkedHashMap`, replaces an equal key's value and exposes an unmodifiable view.
+3. Notes matching a day are joined in iteration order with two newlines. No match yields null.
+4. A write refreshes the planner when the active date exists and matches.
+5. An absent JSON notes map is empty. A null note for a valid date raises `IllegalValueException`.
+6. The panel shows the initial note when present, then passes updates to `showNote` through a listener.
+
+**FastImage** covered six details of Ruby image resolution handling.
+
+1. The class method returns a pair of densities and a unit, or nil.
+2. BMP returns nil for headers below 40 bytes or two zero densities. Otherwise it uses meters.
+3. EXIF skips backward offsets and treats a zero denominator as nil for that axis.
+4. A JFIF segment before a scan or frame takes precedence over earlier EXIF data. Unit zero means no units.
+5. PNG reads `pHYs` and maps 1 to meters and other unit bytes to no units. Encountering `IDAT` or `IEND` first returns nil.
+6. TIFF needs both axes and defaults to inches when the unit tag is absent.
+
+</details>
+
 ## Reproduce
 
 Use Linux or WSL with `/usr/bin/git` and Python 3.9+. The first run downloads the manifest and Git objects from the public ReviewBench mirrors into a new cache. It never checks out or executes the PR code. Each comparison uses disposable repositories, a private home directory and temporary shims. The script leaves the installed Git and shell settings alone.
@@ -63,6 +113,6 @@ go build -buildvcs=false -o "$work/hgit-dev" ./cmd/hgit
 python3 -B benchmarks/reviewbench/measure.py "$work/cache" "$work/hgit-023" "$work/hgit-dev" --fetch
 ```
 
-Omit `--fetch` to reuse the cache. Add `--rtk /path/to/rtk` for the optional RTK comparison. We used the published Linux x86-64 musl binary. Add `--tokens` in an environment with `tiktoken==0.14.0` and the `o200k_base` encoding to reproduce the tables. By default the script reports bytes. Token counts use `encode_ordinary` per response, with stdout alone for the corpus and stdout plus stderr for Pika.
+Omit `--fetch` to reuse the cache. Add `--rtk /path/to/rtk` for the optional RTK comparison. We used the published Linux x86-64 musl binary. Add `--tokens` in an environment with `tiktoken==0.14.0` and the `o200k_base` encoding to reproduce the tables. By default the script reports bytes. Token counts use `encode_ordinary` per response, with stdout alone for the corpus and stdout plus stderr for the guided exercises.
 
-[measure.py](measure.py) prints per-PR results and includes the [Pika read sequences](pika.py). The displayed wall times include process startup and depend on the local machine and cache state. Replays measure output for fixed reads. Fresh reviewers are required to test changes in behavior.
+[measure.py](measure.py) prints per-PR results and replays [all 30 read sequences](reviews.py). The displayed wall times include process startup and depend on the local machine and cache state. Replays measure output for fixed reads. Fresh reviewers are required to test changes in behavior.
