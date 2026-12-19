@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -42,8 +43,11 @@ def replay(binary, traces, encode):
             outputs = [capture(root / case, cmd) for cmd in commands]
             diff = outputs[1]
             tokens = sum(len(encode(out.decode())) for out in outputs) if encode else "-"
+            summaries = diff.count(b"[summary only") + sum(
+                int(n) for n in re.findall(rb"(?m)^\[hasugit: summary only for (\d+) files", diff)
+            )
             print(binary.name, case, len(commands), sum(map(len, outputs)), tokens,
-                  len(diff.splitlines()), diff.count(b"[summary only"), diff.count(b"lines truncated"))
+                  len(diff.splitlines()), summaries, diff.count(b"lines truncated"))
 
 
 if __name__ == "__main__":

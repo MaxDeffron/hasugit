@@ -333,7 +333,7 @@ Date:   Sat Nov 28 10:00:00 2026 +0500
     init: seed repository
 `
 	got := CompressLog(raw, 1, false)
-	if !strings.Contains(got, "1234567 2026-11-29 (HEAD -> main) feat: add tag filtering") {
+	if !strings.Contains(got, "1234567 2026-11-29 (HEAD -> main) [Alice] feat: add tag filtering") {
 		t.Fatalf("unexpected compressed log:\n%s", got)
 	}
 	if !strings.Contains(got, "[hasugit: showing 1 of 2 commits") {
@@ -341,7 +341,7 @@ Date:   Sat Nov 28 10:00:00 2026 +0500
 	}
 
 	gotAll := CompressLog(raw, 1, true)
-	if !strings.Contains(gotAll, "fedcba0 2026-11-28 (tag: v0.1.0, origin/main) init: seed repository") {
+	if !strings.Contains(gotAll, "fedcba0 2026-11-28 (tag: v0.1.0, origin/main) [Alice] init: seed repository") {
 		t.Fatalf("expected refs/tags preserved on non-HEAD commits, got:\n%s", gotAll)
 	}
 }

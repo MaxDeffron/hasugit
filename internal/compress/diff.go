@@ -62,7 +62,7 @@ func CompressShowWithOptions(raw string, cfg config.Config, opts DiffOptions) Re
 
 func compressCommitHeader(header string) string {
 	lines := strings.Split(strings.ReplaceAll(header, "\r\n", "\n"), "\n")
-	var hash, refs, dateStr, merge string
+	var hash, refs, dateStr, merge, author string
 	var msgLines []string
 	inMsg := false
 	for _, line := range lines {
@@ -80,8 +80,8 @@ func compressCommitHeader(header string) string {
 			hash = h
 		case strings.HasPrefix(line, "Merge:"):
 			merge = line
-		case strings.HasPrefix(line, "Author:"):
-			continue
+		case !inMsg && strings.HasPrefix(line, "Author:"):
+			author = compactAuthor(line)
 		case strings.HasPrefix(line, "Date:"):
 			dateStr = compactDate(strings.TrimSpace(strings.TrimPrefix(line, "Date:")))
 		case line == "":
@@ -110,6 +110,9 @@ func compressCommitHeader(header string) string {
 	}
 	if merge != "" {
 		parts = append(parts, "("+merge+")")
+	}
+	if author != "" {
+		parts = append(parts, author)
 	}
 	if subject != "" {
 		parts = append(parts, subject)
@@ -149,7 +152,7 @@ func CompressDiffWithOptions(raw string, cfg config.Config, opts DiffOptions) Re
 	for _, f := range files {
 		// Keep Git's escaping when decoding a path would insert a control
 		// character into a header, a path list or a recovery command.
-		if !printablePath(f.path) || (f.oldPath != f.path && !printablePath(f.oldPath)) {
+		if !printableText(f.path) || (f.oldPath != f.path && !printableText(f.oldPath)) {
 			return Result{Stdout: raw}
 		}
 	}
@@ -168,13 +171,7 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 		f := files[i]
 		isExplicit := f.explicit(opts)
 		change := formatFileChange(f)
-		metadata := ""
-		if len(f.modes) > 0 {
-			metadata += " [" + strings.Join(f.modes, ", ") + "]"
-		}
-		if f.isBinary {
-			metadata += " [binary]"
-		}
+		metadata := f.metadata()
 
 		if !isExplicit && matchesIgnore(f.path, cfg.IgnorePatterns) {
 			omittedPaths = append(omittedPaths, f.pathsForHint())
@@ -183,7 +180,9 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 		}
 
 		header := "=== " + change + " ===" + metadata
-		if f.isBinary {
+		// Mode-only edits, empty files and pure renames have no hidden
+		// hunks, even after the review budget has been exhausted.
+		if f.isBinary || len(f.hunks) == 0 {
 			out.WriteString(header + "\n")
 			totalLinesWritten++
 			continue
@@ -191,15 +190,9 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 
 		if !isExplicit && (budgetHit || (cfg.MaxDiffLines > 0 && totalLinesWritten >= cfg.MaxDiffLines)) {
 			budgetHit = true
-			// Keep one concrete example and the path on every summary.
-			// Repeating long ranges or -C directories can cost more than the diff.
-			if summaries == 0 {
-				fmt.Fprintf(&out, "%s [summary only — run '%s -- %s' for this file or substitute another path below]\n", header, opts.Hint, f.pathsForHint())
-			} else {
-				fmt.Fprintf(&out, "%s [summary only]\n", header)
-			}
-			summaries++
-			totalLinesWritten++
+			count := writeSummaries(&out, files[i:], cfg, opts, summaries == 0)
+			summaries += count
+			i += count - 1
 			continue
 		}
 
@@ -258,6 +251,17 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 	}
 
 	return Result{Stdout: out.String(), HasPathHints: hasTruncation || summaries > 0 || len(omittedPaths) > 0}
+}
+
+func (f diffFile) metadata() string {
+	var s string
+	if len(f.modes) > 0 {
+		s = " [" + strings.Join(f.modes, ", ") + "]"
+	}
+	if f.isBinary {
+		s += " [binary]"
+	}
+	return s
 }
 
 func (f diffFile) explicit(opts DiffOptions) bool {

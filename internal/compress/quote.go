@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-func printablePath(name string) bool {
+func printableText(name string) bool {
 	return utf8.ValidString(name) && strings.IndexFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) < 0
 }
 
