@@ -1,11 +1,11 @@
-<h1 align="center">
-  <a href="assets/hasu-mascot.jpg">
+<p align="center">
+  <a id="hasugit" href="assets/hasu-mascot.jpg">
     <picture>
       <source media="(max-width: 640px)" srcset="assets/readme-mobile.jpg">
       <img src="assets/readme-header.jpg" width="100%" alt="HasuGit (hgit) — Local checkpoints and compact Git diffs for coding agents">
     </picture>
   </a>
-</h1>
+</p>
 
 <p align="center">
   <a href="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml"><img src="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
