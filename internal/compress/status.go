@@ -28,12 +28,22 @@ func CompressStatus(raw string) string {
 		}
 		// Git indents paths with a tab. A filename can itself look exactly
 		// like a section header, a branch banner, or a clean-tree message.
-		if section == "untracked" && strings.HasPrefix(rawLine, "\t") {
-			untracked = append(untracked, strings.TrimPrefix(rawLine, "\t"))
+		if section != "" && strings.HasPrefix(rawLine, "\t") {
+			switch section {
+			case "staged":
+				staged = append(staged, compactStatusEntry(line))
+			case "modified":
+				modified = append(modified, compactStatusEntry(line))
+			case "untracked":
+				untracked = append(untracked, strings.TrimPrefix(rawLine, "\t"))
+			case "unmerged":
+				unmerged = append(unmerged, compactStatusEntry(line))
+			}
 			continue
 		}
 		// Skip git tutorial hints
 		if strings.HasPrefix(line, "(use \"git ") ||
+			strings.HasPrefix(line, "(commit or discard the untracked or modified content in submodules)") ||
 			strings.HasPrefix(line, "no changes added to commit") ||
 			strings.HasPrefix(line, "nothing added to commit") ||
 			strings.HasPrefix(line, "(all conflicts fixed") ||
@@ -85,15 +95,10 @@ func CompressStatus(raw string) string {
 			continue
 		}
 
-		switch section {
-		case "staged":
-			staged = append(staged, compactStatusEntry(line))
-		case "modified":
-			modified = append(modified, compactStatusEntry(line))
-		case "untracked":
-			untracked = append(untracked, line)
-		case "unmerged":
-			unmerged = append(unmerged, compactStatusEntry(line))
+		// Unrecognized trailers, including status.showStash and submodule
+		// summaries, are not paths. Preserve them instead of inventing files.
+		if section != "" || strings.HasPrefix(line, "Your stash currently has ") {
+			return raw
 		}
 	}
 

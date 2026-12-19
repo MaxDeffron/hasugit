@@ -55,12 +55,13 @@ func CompressShowWithOptions(raw string, cfg config.Config, opts DiffOptions) Re
 	if compactHeader == "" {
 		return diffRes
 	}
-	return Result{Stdout: compactHeader + "\n" + diffRes.Stdout}
+	diffRes.Stdout = compactHeader + "\n" + diffRes.Stdout
+	return diffRes
 }
 
 func compressCommitHeader(header string) string {
 	lines := strings.Split(strings.ReplaceAll(header, "\r\n", "\n"), "\n")
-	var hash, refs, dateStr string
+	var hash, refs, dateStr, merge string
 	var msgLines []string
 	inMsg := false
 	for _, line := range lines {
@@ -76,7 +77,9 @@ func compressCommitHeader(header string) string {
 				h = h[:7]
 			}
 			hash = h
-		case strings.HasPrefix(line, "Author:") || strings.HasPrefix(line, "Merge:"):
+		case strings.HasPrefix(line, "Merge:"):
+			merge = line
+		case strings.HasPrefix(line, "Author:"):
 			continue
 		case strings.HasPrefix(line, "Date:"):
 			dateStr = compactDate(strings.TrimSpace(strings.TrimPrefix(line, "Date:")))
@@ -104,6 +107,9 @@ func compressCommitHeader(header string) string {
 	if refs != "" {
 		parts = append(parts, refs)
 	}
+	if merge != "" {
+		parts = append(parts, "("+merge+")")
+	}
 	if subject != "" {
 		parts = append(parts, subject)
 	}
@@ -118,7 +124,9 @@ func CompressDiff(raw string, cfg config.Config, explicitPaths map[string]bool) 
 }
 
 func unusualDiff(raw string) bool {
-	for _, prefix := range []string{"diff --cc ", "diff --combined ", "Submodule ", "GIT binary patch"} {
+	// A cached diff may interleave ordinary hunks with unresolved paths.
+	// These notices are outside the hunks and would be lost as context.
+	for _, prefix := range []string{"diff --cc ", "diff --combined ", "* Unmerged path ", "Submodule ", "GIT binary patch"} {
 		if strings.HasPrefix(raw, prefix) || strings.Contains(raw, "\n"+prefix) {
 			return true
 		}
@@ -144,6 +152,7 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 	var omittedNoisy, omittedPaths []string
 	totalLinesWritten := 0
 	budgetHit := false
+	hasTruncation := false
 	summaries := 0
 
 	for _, f := range files {
@@ -151,7 +160,7 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 			(f.oldPath != "" && matchesExplicitPath(f.oldPath, opts.ExplicitPaths))
 
 		if !isExplicit && matchesIgnore(f.path, cfg.IgnorePatterns) {
-			omittedPaths = append(omittedPaths, quotePathForHint(f.path))
+			omittedPaths = append(omittedPaths, f.pathsForHint())
 			omittedNoisy = append(omittedNoisy, fmt.Sprintf("%s (+%d/-%d)", f.path, f.added, f.deleted))
 			continue
 		}
@@ -172,7 +181,7 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 			// Keep one concrete example and the path on every summary.
 			// Repeating long ranges or -C directories can cost more than the diff.
 			if summaries == 0 {
-				fmt.Fprintf(&out, "%s [summary only — run '%s -- %s' for this file or substitute another path below]\n", header, opts.Hint, quotePathForHint(f.path))
+				fmt.Fprintf(&out, "%s [summary only — run '%s -- %s' for this file or substitute another path below]\n", header, opts.Hint, f.pathsForHint())
 			} else {
 				fmt.Fprintf(&out, "%s [summary only]\n", header)
 			}
@@ -214,9 +223,10 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 			totalLinesWritten++
 		}
 		if limit < len(fileLines) {
+			hasTruncation = true
 			truncated := len(fileLines) - limit
 			fmt.Fprintf(&out, "[... +%d lines truncated in %s — run '%s -- %s']\n",
-				truncated, f.path, opts.Hint, quotePathForHint(f.path))
+				truncated, f.path, opts.Hint, f.pathsForHint())
 			totalLinesWritten++
 		}
 	}
@@ -226,7 +236,15 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 			len(omittedNoisy), strings.Join(omittedNoisy, ", "), opts.Hint, strings.Join(omittedPaths, " "))
 	}
 
-	return Result{Stdout: out.String()}
+	return Result{Stdout: out.String(), HasPathHints: hasTruncation || summaries > 0 || len(omittedPaths) > 0}
+}
+
+func (f diffFile) pathsForHint() string {
+	// Selecting only the destination makes Git show a whole-file addition.
+	if (f.status == "R" || f.status == "C") && f.oldPath != "" {
+		return quotePathForHint(f.oldPath) + " " + quotePathForHint(f.path)
+	}
+	return quotePathForHint(f.path)
 }
 
 func quotePathForHint(p string) string {

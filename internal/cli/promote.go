@@ -115,25 +115,21 @@ func cmdPromote(args []string) int {
 		fmt.Fprintf(os.Stderr, "hgit promote: %v\n", err)
 		return 1
 	}
-	// Reserve Git's index lock and use it as a private candidate index. The
-	// original index stays intact on every failure, including a rejected hook.
-	indexPath := filepath.Join(realGitDir, "index")
-	lockPath := indexPath + ".lock"
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+	// Lock both indexes before checking them. In particular, a second
+	// writer must not stage shadow changes during a slow real commit hook
+	// only to have the final shadow sync silently replace them.
+	realLock, err := reserveGitIndex(realGitDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: cannot lock real index: %v\n", err)
 		return 1
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(lockPath)
-		}
-	}()
-	if err := lock.Close(); err != nil {
-		fmt.Fprintf(os.Stderr, "hgit promote --squash: %v\n", err)
+	defer realLock.discard()
+	shadowLock, err := reserveGitIndex(shadowDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: cannot lock shadow index: %v\n", err)
 		return 1
 	}
+	defer shadowLock.discard()
 
 	expectedTree, err := checkPromoteState(realGit, rootDir, shadowDir, includeWorktree)
 	if err != nil {
@@ -155,7 +151,7 @@ func cmdPromote(args []string) int {
 		return 1
 	}
 
-	env := []string{"GIT_INDEX_FILE=" + lockPath}
+	env := []string{"GIT_INDEX_FILE=" + realLock.path}
 	if dryRun {
 		// Compute the same tree as a real squash without writing any real objects.
 		objects, err := os.MkdirTemp(realGitDir, "promote-objects-*")
@@ -166,15 +162,9 @@ func cmdPromote(args []string) int {
 		defer os.RemoveAll(objects)
 		env = append(env, "GIT_OBJECT_DIRECTORY="+objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+filepath.Join(realCommonDir, "objects"))
 	}
-	if err := copyFileAtomic(indexPath, lockPath); err != nil {
-		if os.IsNotExist(err) {
-			// An unborn real repo may have no index yet.
-			err = runGitEnv(realGit, rootDir, env, "read-tree", "--empty").Err()
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "hgit promote --squash: prepare real index: %v\n", err)
-			return 1
-		}
+	if err := realLock.prepare(realGit, rootDir); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: prepare real index: %v\n", err)
+		return 1
 	}
 	if err := runGitEnv(realGit, rootDir, env, "add", "-A").Err(); err != nil {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: staging failed: %v\n", err)
@@ -213,9 +203,8 @@ func cmdPromote(args []string) int {
 		return 1
 	}
 
-	committed = true
-	if err := os.Rename(lockPath, indexPath); err != nil {
-		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit succeeded but index installation failed. Candidate retained at %s: %v\n", lockPath, err)
+	if err := realLock.install(); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit succeeded but %v\n", err)
 		return 1
 	}
 	newShortHead, _ := realgit.Output(realGit, rootDir, "rev-parse", "--short", "HEAD")
@@ -225,7 +214,7 @@ func cmdPromote(args []string) int {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit %s succeeded, but its tree could not be verified against %s. Check hooks and inspect git --real show before proceeding. Shadow history was left unchanged. Do not retry the commit.\n", newShortHead, candidate)
 		return 1
 	}
-	backupRef, syncErr := syncShadowToRealHead(realGit, rootDir, shadowDir)
+	backupRef, syncErr := syncShadowToRealHead(realGit, rootDir, shadowDir, shadowLock)
 	if syncErr != nil {
 		fmt.Fprintf(os.Stderr, "hgit promote --squash: real commit %s succeeded, but failed to sync %s: %v\n",
 			newShortHead, config.ShadowDirName, syncErr)

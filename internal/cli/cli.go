@@ -18,7 +18,7 @@ import (
 	"github.com/MaxDeffron/hasugit/internal/realgit"
 )
 
-const Version = "0.2.2"
+const Version = "0.2.3"
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -370,12 +370,23 @@ func cmdCheckpoint(args []string) int {
 	}
 
 	gitArgs := []string{"--git-dir=" + shadowDir, "--work-tree=" + rootDir}
-	if res := realgit.Run(realGit, rootDir, append(gitArgs, "add", "-A")...); res.ExitCode != 0 {
-		fmt.Fprintf(os.Stderr, "hgit checkpoint: %s\n", strings.TrimSpace(res.Stderr))
+	lock, err := reserveGitIndex(shadowDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hgit checkpoint: cannot lock shadow index: %v\n", err)
+		return 1
+	}
+	defer lock.discard()
+	if err := lock.prepare(realGit, rootDir); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit checkpoint: prepare shadow index: %v\n", err)
+		return 1
+	}
+	env := []string{"GIT_INDEX_FILE=" + lock.path}
+	if err := stageCheckpoint(realGit, rootDir, env, gitArgs); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit checkpoint: %v\n", err)
 		return 1
 	}
 
-	res := realgit.Run(realGit, rootDir, append(gitArgs, "commit", "-m", msg)...)
+	res := runGitEnv(realGit, rootDir, env, append(gitArgs, "commit", "-m", msg)...)
 	if res.ExitCode != 0 {
 		if res.Stdout != "" {
 			fmt.Fprint(os.Stderr, res.Stdout)
@@ -385,8 +396,50 @@ func cmdCheckpoint(args []string) int {
 		}
 		return res.ExitCode
 	}
+	if err := lock.install(); err != nil {
+		fmt.Fprintf(os.Stderr, "hgit checkpoint: commit succeeded but %v\n", err)
+		return 1
+	}
 	fmt.Print(res.Stdout)
 	return 0
+}
+
+// Only reject paths with a staged version that add -A would replace. Comparing
+// the two trees also handles staged deletions, renames and Git clean filters.
+func stageCheckpoint(git, root string, env, repo []string) error {
+	run := func(args ...string) realgit.Result {
+		return runGitEnv(git, root, env, append(repo, args...)...)
+	}
+	diff := []string{"diff", "--cached", "--name-only", "-z", "--no-renames", "--ignore-submodules=none"}
+	staged := run(append(diff, "--")...)
+	if err := staged.Err(); err != nil {
+		return err
+	}
+	if staged.Stdout == "" {
+		return run("add", "-A").Err()
+	}
+
+	before := run("write-tree")
+	if err := before.Err(); err != nil {
+		return err
+	}
+	if err := run("add", "-A").Err(); err != nil {
+		return err
+	}
+	changed := run(append(diff, strings.TrimSpace(before.Stdout), "--")...)
+	if err := changed.Err(); err != nil {
+		return err
+	}
+	paths := make(map[string]bool)
+	for _, name := range strings.Split(staged.Stdout, "\x00") {
+		paths[name] = true
+	}
+	for _, name := range strings.Split(changed.Stdout, "\x00") {
+		if name != "" && paths[name] {
+			return fmt.Errorf("would replace staged changes to %q. Commit the staged version first or unstage it before retrying", name)
+		}
+	}
+	return nil
 }
 
 func cmdRollback(args []string) int {
@@ -426,7 +479,7 @@ func cmdRollback(args []string) int {
 		fmt.Fprintf(os.Stderr, "hgit rollback: skipping reset: %v\n", err)
 		return 1
 	}
-	res := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "--work-tree="+rootDir, "reset", "--hard", target)
+	res := realgit.Run(realGit, rootDir, "--git-dir="+shadowDir, "--work-tree="+rootDir, "reset", "--hard", "--no-recurse-submodules", target)
 	if res.ExitCode != 0 {
 		if res.Stdout != "" {
 			fmt.Fprint(os.Stderr, res.Stdout)

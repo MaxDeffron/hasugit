@@ -10,6 +10,7 @@ type logEntry struct {
 	hash    string
 	refs    string
 	date    string
+	merge   string
 	subject string
 }
 
@@ -50,7 +51,11 @@ func CompressLog(raw string, maxEntries int, hasExplicitLimit bool) string {
 			continue
 		}
 		if !inBody {
-			if strings.HasPrefix(line, "Author:") || strings.HasPrefix(line, "Merge:") {
+			if strings.HasPrefix(line, "Merge:") {
+				cur.merge = line
+				continue
+			}
+			if strings.HasPrefix(line, "Author:") {
 				continue
 			}
 			if strings.HasPrefix(line, "Date:") {
@@ -90,6 +95,9 @@ func CompressLog(raw string, maxEntries int, hasExplicitLimit bool) string {
 		}
 		if e.refs != "" {
 			parts = append(parts, e.refs)
+		}
+		if e.merge != "" {
+			parts = append(parts, "("+e.merge+")")
 		}
 		if e.subject != "" {
 			parts = append(parts, e.subject)
