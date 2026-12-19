@@ -166,21 +166,11 @@ func Run(args []string) int {
 		return execPassthrough(realGit, execArgs)
 	}
 
-	// `git --raw <subcmd>` bypasses compression while keeping shadow routing.
-	if parsed.forceRaw {
-		return runCaptured(realGit, execArgs, parsed.subcmd, parsed.subArgs, startDir, rootDir, shadowDir, cfg, false)
-	}
-
-	// Mode: passthrough-log -> byte-identical output, local metrology only.
-	if cfg.Mode == config.ModePassthroughLog {
-		return runCaptured(realGit, execArgs, parsed.subcmd, parsed.subArgs, startDir, rootDir, shadowDir, cfg, false)
-	}
-
-	// Modes: shadow & compress-only -> compress output + record local metrology.
-	return runCaptured(realGit, execArgs, parsed.subcmd, parsed.subArgs, startDir, rootDir, shadowDir, cfg, true)
+	return runCaptured(realGit, execArgs, parsed, rootDir, shadowDir, cfg)
 }
 
-func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []string, startDir, rootDir, shadowDir string, cfg config.Config, doCompress bool) int {
+func runCaptured(realGit string, execArgs []string, parsed parsedGitArgs, rootDir, shadowDir string, cfg config.Config) int {
+	subcmd, subArgs, startDir := parsed.subcmd, parsed.subArgs, parsed.targetDir
 	start := time.Now()
 	cmd := exec.Command(realGit, execArgs...)
 	cmd.Stdin = os.Stdin
@@ -208,6 +198,8 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 
 	outStdout := rawStdout
 	outStderr := rawStderr
+	hasPathHints := false
+	doCompress := !parsed.forceRaw && cfg.Mode != config.ModePassthroughLog
 	if doCompress && !compress.PreserveOutput(subcmd, subArgs, cfg) {
 		cwd, _ := os.Getwd()
 		// Compare physical paths on both sides. Windows can spell the
@@ -226,6 +218,7 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 			ChangedDir: cwd != startDir,
 		})
 		outStdout = res.Stdout
+		hasPathHints = res.HasPathHints
 		outStderr = compress.CompressStderr(rawStderr, exitCode)
 		if res.HasPathHints && startDir != rootDir {
 			// A relative diff can display a path identical to a different
@@ -250,6 +243,18 @@ func runCaptured(realGit string, execArgs []string, subcmd string, subArgs []str
 	rawCombined := rawStdout + rawStderr
 	outCombined := outStdout + outStderr
 	ev := metrics.MakeEvent(string(cfg.Mode), subcmd, subArgs, exitCode, rawCombined, outCombined, time.Since(start).Milliseconds())
+	// A relative diff may have reverted to Git's original output above.
+	switch {
+	case parsed.forceRaw:
+		ev.Delivery = metrics.Raw
+	case outStdout == rawStdout:
+		ev.Delivery = metrics.Unchanged
+	case hasPathHints:
+		ev.Delivery = metrics.Partial
+	default:
+		ev.Delivery = metrics.Compact
+	}
+	ev.LabelRead(startDir, execArgs, subArgs, stdoutBuf.Bytes())
 	_ = metrics.Record(shadowDir, ev)
 
 	return exitCode
