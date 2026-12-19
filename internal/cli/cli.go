@@ -18,7 +18,7 @@ import (
 	"github.com/MaxDeffron/hasugit/internal/realgit"
 )
 
-const Version = "0.2.3"
+const Version = "0.3.0-dev"
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -316,6 +316,9 @@ func cmdStatus() int {
 	fmt.Printf("Root:      %s\n", rootDir)
 	fmt.Printf("Mode:      %s\n", cfg.Mode)
 	fmt.Printf("Format:    %s\n", cfg.DiffFormat)
+	if cfg.DiffFormat == config.DiffCompact {
+		fmt.Printf("Grouping:  %t\n", cfg.GroupRepeatedEdits)
+	}
 	fmt.Printf("Real git:  %s\n", realGit)
 	fmt.Printf("Limits:    context=%d, max_diff_lines=%d, max_file_lines=%d, max_log=%d\n",
 		cfg.ContextLines, cfg.MaxDiffLines, cfg.MaxFileLines, cfg.MaxLogEntries)

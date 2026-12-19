@@ -43,27 +43,29 @@ const (
 )
 
 type Config struct {
-	Enabled         bool     `json:"enabled"`
-	Mode            Mode     `json:"mode"`
-	DiffFormat      string   `json:"diff_format"`
-	ContextLines    int      `json:"context_lines"`
-	MaxDiffLines    int      `json:"max_diff_lines"`
-	MaxFileLines    int      `json:"max_file_lines"`
-	MaxLogEntries   int      `json:"max_log_entries"`
-	BlockRemotePush bool     `json:"block_remote_push"`
-	IgnorePatterns  []string `json:"ignore_patterns"`
+	Enabled            bool     `json:"enabled"`
+	Mode               Mode     `json:"mode"`
+	DiffFormat         string   `json:"diff_format"`
+	GroupRepeatedEdits bool     `json:"group_repeated_edits"`
+	ContextLines       int      `json:"context_lines"`
+	MaxDiffLines       int      `json:"max_diff_lines"`
+	MaxFileLines       int      `json:"max_file_lines"`
+	MaxLogEntries      int      `json:"max_log_entries"`
+	BlockRemotePush    bool     `json:"block_remote_push"`
+	IgnorePatterns     []string `json:"ignore_patterns"`
 }
 
 func Default() Config {
 	return Config{
-		Enabled:         true,
-		Mode:            ModeShadow,
-		DiffFormat:      DiffCompact,
-		ContextLines:    DefaultContextLines,
-		MaxDiffLines:    DefaultMaxDiffLines,
-		MaxFileLines:    DefaultMaxFileLines,
-		MaxLogEntries:   DefaultMaxLogEntries,
-		BlockRemotePush: true,
+		Enabled:            true,
+		Mode:               ModeShadow,
+		DiffFormat:         DiffCompact,
+		GroupRepeatedEdits: true,
+		ContextLines:       DefaultContextLines,
+		MaxDiffLines:       DefaultMaxDiffLines,
+		MaxFileLines:       DefaultMaxFileLines,
+		MaxLogEntries:      DefaultMaxLogEntries,
+		BlockRemotePush:    true,
 		IgnorePatterns: []string{
 			"package-lock.json",
 			"npm-shrinkwrap.json",

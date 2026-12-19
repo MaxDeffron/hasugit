@@ -98,3 +98,65 @@ func TestReviewFidelity(t *testing.T) {
 		t.Error("rename recovery produced a different patch")
 	}
 }
+
+func TestRepeatedEditReview(t *testing.T) {
+	hgit, _, shim, git := buildTestBinaries(t)
+	env := []string{"HASUGIT_REAL_GIT=" + git, "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+	dir, run, _, write := safetyFixture(t, git, env)
+	run(hgit, "init", "--mode", "compress-only")
+	run(git, "config", "core.quotePath", "true")
+	const folder = "café dir"
+	names := []string{"a", "b", "c", "d", "package-lock.json"}
+	for _, name := range names {
+		write(folder+"/"+name, "base\n")
+	}
+	run(git, "add", "-A")
+	run(git, "commit", "-qm", "base files")
+	for _, name := range names {
+		write(folder+"/"+name, "changed\n")
+	}
+	write(folder+"/d", "changed\r\n")
+	write(folder+"/package-lock.json", "dependency\n")
+
+	compact := func(args ...string) {
+		t.Helper()
+		out := run(shim, args...)
+		for _, want := range []string{"3 modified files", "\"café dir/a\", \"café dir/b\", \"café dir/c\"",
+			"=== M café dir/d ", "+changed\r\n", "omitted 1 noisy file(s): café dir/package-lock.json", "-- 'café dir/package-lock.json'"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v missing %q in %q", args, want, out)
+			}
+		}
+		if strings.Count(out, "+changed\n") != 1 || strings.Contains(out, "+dependency") {
+			t.Errorf("%v unexpected compact edits: %q", args, out)
+		}
+	}
+	exact := func(args ...string) {
+		t.Helper()
+		want, wantErr, code := runCmdSep(t, dir, env, git, args...)
+		got, gotErr, gotCode := runCmdSep(t, dir, env, shim, args...)
+		if code != 0 || gotCode != code || got != want || gotErr != wantErr || want == "" {
+			t.Errorf("%v differs from Git: exit %d/%d, stdout %q/%q, stderr %q/%q", args, gotCode, code, got, want, gotErr, wantErr)
+		}
+	}
+	compact("diff")
+	compact("-c", "diff.noprefix=true", "diff")
+	if out := run(shim, "diff", folder); strings.Contains(out, "identical") || !strings.Contains(out, "+dependency") {
+		t.Errorf("positional directory was grouped or filtered: %s", out)
+	}
+	for _, flag := range []string{"--patch", "--binary", "--full-index", "-U2", "--stat"} {
+		exact("diff", flag)
+	}
+	exact("diff", "--", folder)
+	run(git, "add", "-A")
+	compact("diff", "--cached")
+	exact("diff", "--staged", "--binary")
+	run(git, "commit", "-qm", "update")
+	compact("show", "HEAD")
+	compact("diff", "HEAD^..HEAD")
+	exact("show", "HEAD:"+folder+"/d")
+	exact("show", "HEAD", "--", folder)
+	run(hgit, "init", "--diff-format", "unified")
+	exact("show", "HEAD")
+	exact("diff", "HEAD^..HEAD")
+}

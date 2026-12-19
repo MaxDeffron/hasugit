@@ -15,14 +15,15 @@ type DiffOptions struct {
 }
 
 type diffFile struct {
-	path     string
-	oldPath  string
-	status   string // M, A, D, R, C
-	isBinary bool
-	added    int
-	deleted  int
-	modes    []string
-	hunks    []diffHunk
+	path        string
+	oldPath     string
+	status      string // M, A, D, R, C
+	isBinary    bool
+	regularMode string // unchanged file mode from the index line, when known
+	added       int
+	deleted     int
+	modes       []string
+	hunks       []diffHunk
 }
 
 type diffHunk struct {
@@ -143,7 +144,15 @@ func CompressDiffWithOptions(raw string, cfg config.Config, opts DiffOptions) Re
 	if opts.Hint == "" {
 		opts.Hint = "git --raw diff"
 	}
-	files := parseUnifiedDiff(strings.ReplaceAll(raw, "\r\n", "\n"))
+	// A CR immediately before LF in a hunk can be part of the edit.
+	files := parseUnifiedDiff(raw)
+	for _, f := range files {
+		// Keep Git's escaping when decoding a path would insert a control
+		// character into a header, a path list or a recovery command.
+		if !printablePath(f.path) || (f.oldPath != f.path && !printablePath(f.oldPath)) {
+			return Result{Stdout: raw}
+		}
+	}
 	return renderCompactDiff(files, cfg, opts)
 }
 
@@ -155,23 +164,27 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 	hasTruncation := false
 	summaries := 0
 
-	for _, f := range files {
-		isExplicit := matchesExplicitPath(f.path, opts.ExplicitPaths) ||
-			(f.oldPath != "" && matchesExplicitPath(f.oldPath, opts.ExplicitPaths))
+	for i := 0; i < len(files); i++ {
+		f := files[i]
+		isExplicit := f.explicit(opts)
+		change := formatFileChange(f)
+		metadata := ""
+		if len(f.modes) > 0 {
+			metadata += " [" + strings.Join(f.modes, ", ") + "]"
+		}
+		if f.isBinary {
+			metadata += " [binary]"
+		}
 
 		if !isExplicit && matchesIgnore(f.path, cfg.IgnorePatterns) {
 			omittedPaths = append(omittedPaths, f.pathsForHint())
-			omittedNoisy = append(omittedNoisy, fmt.Sprintf("%s (+%d/-%d)", f.path, f.added, f.deleted))
+			omittedNoisy = append(omittedNoisy, strings.TrimPrefix(change, "M ")+metadata)
 			continue
 		}
 
-		header := formatFileHeader(f)
-		if len(f.modes) > 0 {
-			header += " [" + strings.Join(f.modes, ", ") + "]"
-		}
-
+		header := "=== " + change + " ===" + metadata
 		if f.isBinary {
-			out.WriteString(header + " [binary]\n")
+			out.WriteString(header + "\n")
 			totalLinesWritten++
 			continue
 		}
@@ -190,16 +203,24 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 			continue
 		}
 
-		out.WriteString(header + "\n")
-		totalLinesWritten++
-
-		var fileLines []string
-		for _, h := range f.hunks {
-			for _, sh := range tightenHunkValid(h, cfg.ContextLines) {
-				fileLines = append(fileLines, sh.header)
-				fileLines = append(fileLines, sh.lines...)
+		fileLines := f.compactLines(cfg.ContextLines)
+		if cfg.GroupRepeatedEdits && !isExplicit {
+			if count, rows := repeatedEdits(files[i:], fileLines, cfg, opts, totalLinesWritten); count > 0 {
+				fmt.Fprintf(&out, "=== %d modified files (+%d/-%d each) [identical compact hunks] ===\n", count, f.added, f.deleted)
+				for _, row := range rows {
+					out.WriteString(row + "\n")
+				}
+				for _, line := range fileLines {
+					out.WriteString(line + "\n")
+				}
+				totalLinesWritten += 1 + len(rows) + len(fileLines)
+				i += count - 1
+				continue
 			}
 		}
+
+		out.WriteString(header + "\n")
+		totalLinesWritten++
 
 		limit := len(fileLines)
 		if !isExplicit {
@@ -239,6 +260,22 @@ func renderCompactDiff(files []diffFile, cfg config.Config, opts DiffOptions) Re
 	return Result{Stdout: out.String(), HasPathHints: hasTruncation || summaries > 0 || len(omittedPaths) > 0}
 }
 
+func (f diffFile) explicit(opts DiffOptions) bool {
+	return matchesExplicitPath(f.path, opts.ExplicitPaths) ||
+		(f.oldPath != f.path && matchesExplicitPath(f.oldPath, opts.ExplicitPaths))
+}
+
+func (f diffFile) compactLines(context int) []string {
+	var lines []string
+	for _, h := range f.hunks {
+		for _, sh := range tightenHunkValid(h, context) {
+			lines = append(lines, sh.header)
+			lines = append(lines, sh.lines...)
+		}
+	}
+	return lines
+}
+
 func (f diffFile) pathsForHint() string {
 	// Selecting only the destination makes Git show a whole-file addition.
 	if (f.status == "R" || f.status == "C") && f.oldPath != "" {
@@ -263,18 +300,16 @@ func quoteForHint(p string) string {
 	return p
 }
 
-func formatFileHeader(f diffFile) string {
+func formatFileChange(f diffFile) string {
 	switch f.status {
 	case "A":
-		return fmt.Sprintf("=== A %s (+%d) ===", f.path, f.added)
+		return fmt.Sprintf("A %s (+%d)", f.path, f.added)
 	case "D":
-		return fmt.Sprintf("=== D %s (-%d) ===", f.path, f.deleted)
-	case "R":
-		return fmt.Sprintf("=== R %s -> %s (+%d/-%d) ===", f.oldPath, f.path, f.added, f.deleted)
-	case "C":
-		return fmt.Sprintf("=== C %s -> %s (+%d/-%d) ===", f.oldPath, f.path, f.added, f.deleted)
+		return fmt.Sprintf("D %s (-%d)", f.path, f.deleted)
+	case "R", "C":
+		return fmt.Sprintf("%s %s -> %s (+%d/-%d)", f.status, f.oldPath, f.path, f.added, f.deleted)
 	default:
-		return fmt.Sprintf("=== M %s (+%d/-%d) ===", f.path, f.added, f.deleted)
+		return fmt.Sprintf("M %s (+%d/-%d)", f.path, f.added, f.deleted)
 	}
 }
 
@@ -341,6 +376,8 @@ func parseUnifiedDiff(raw string) []diffFile {
 				cur.modes = append(cur.modes, clean)
 			case strings.HasPrefix(clean, "index ") && (strings.HasSuffix(clean, " 120000") || strings.HasSuffix(clean, " 160000")):
 				cur.modes = append(cur.modes, "mode "+clean[len(clean)-6:])
+			case strings.HasPrefix(clean, "index ") && (strings.HasSuffix(clean, " 100644") || strings.HasSuffix(clean, " 100755")):
+				cur.regularMode = clean[len(clean)-6:]
 			case strings.HasPrefix(clean, "rename from "):
 				cur.status = "R"
 				cur.oldPath = unquoteCPath(strings.TrimPrefix(clean, "rename from "))
@@ -402,7 +439,7 @@ func parseUnifiedDiff(raw string) []diffFile {
 // headers that `git apply` accepts cleanly.
 func tightenHunkValid(h diffHunk, ctxLines int) []diffHunk {
 	n := len(h.lines)
-	if n == 0 || ctxLines < 0 {
+	if n == 0 || ctxLines < 0 || ctxLines >= n {
 		return []diffHunk{h}
 	}
 
@@ -418,22 +455,16 @@ func tightenHunkValid(h diffHunk, ctxLines int) []diffHunk {
 
 	keep := make([]bool, n)
 	hasChange := false
+	next := 0
 	for i, line := range h.lines {
 		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
 			hasChange = true
-			start := i - ctxLines
-			if start < 0 {
-				start = 0
-			}
-			end := i + ctxLines
-			if end >= n {
-				end = n - 1
-			}
-			for j := start; j <= end; j++ {
+			// Consecutive edits can have long overlapping context windows.
+			end := min(i+ctxLines+1, n)
+			for j := max(i-ctxLines, next); j < end; j++ {
 				keep[j] = true
 			}
-		} else if strings.HasPrefix(line, `\`) && i > 0 && keep[i-1] {
-			keep[i] = true
+			next = end
 		}
 	}
 	if !hasChange {

@@ -408,6 +408,24 @@ func TestReviewPreservesEvidence(t *testing.T) {
 	}
 }
 
+func TestReviewFilteredMetadata(t *testing.T) {
+	raw := "diff --git a/dist/run b/dist/run\nold mode 100644\nnew mode 100755\n" +
+		"diff --git a/dist/link b/dist/link\nindex abc..def 120000\n@@ -1 +1 @@\n-a\n+b\n" +
+		"diff --git a/dist/module b/dist/module\nindex abc..def 160000\n@@ -1 +1 @@\n-Subproject commit abc\n+Subproject commit def\n" +
+		"diff --git a/icon b/dist/icon\nrename from icon\nrename to dist/icon\nBinary files a/icon and b/dist/icon differ\n"
+	out := CompressDiff(raw, config.Default(), nil)
+	for _, want := range []string{"omitted 4 noisy", "dist/run (+0/-0) [old mode 100644, new mode 100755]",
+		"dist/link (+1/-1) [mode 120000]", "dist/module (+1/-1) [mode 160000]",
+		"R icon -> dist/icon (+0/-0) [binary]", "git --raw diff -- dist/run dist/link dist/module icon dist/icon"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %s", want, out)
+		}
+	}
+	if strings.Contains(out, "Subproject commit") {
+		t.Fatalf("ignored hunk leaked into summary: %s", out)
+	}
+}
+
 func TestReviewHintsKeepOriginalSelection(t *testing.T) {
 	cfg := config.Default()
 	raw := "diff --git a/package-lock.json b/package-lock.json\n--- a/package-lock.json\n+++ b/package-lock.json\n@@ -0,0 +1,100 @@\n" + strings.Repeat("+dependency\n", 100)

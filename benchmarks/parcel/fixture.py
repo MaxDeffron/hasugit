@@ -121,12 +121,7 @@ def populate(base):
     assert len(run(base, "git", "diff", "--name-only").splitlines()) == 100
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 fixture.py /path/to/hgit")
-    hgit = Path(sys.argv[1]).resolve(strict=True)
-    root = Path(tempfile.mkdtemp(prefix="parcel-review-"))
-    print(root, flush=True)
+def create_cases(root, hgit):
     run(root, hgit, "shim", "install", "--dir", root / "shim")
     base = root / "initial"
     base.mkdir()
@@ -150,4 +145,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        sys.exit("usage: python3 fixture.py /path/to/hgit")
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    directory = Path(tempfile.mkdtemp(prefix="parcel-review-"))
+    create_cases(directory, binary)
+    print(directory)

@@ -28,6 +28,16 @@ func TestConfigDefaultsAndZeroBudgets(t *testing.T) {
 	if cfg.DiffFormat != DiffUnified || cfg.ContextLines != 0 || cfg.MaxDiffLines != 0 || cfg.MaxFileLines != 0 || cfg.MaxLogEntries != 0 {
 		t.Fatalf("expected explicit 0 budgets and unified format preserved, got %+v", cfg)
 	}
+	if !cfg.GroupRepeatedEdits {
+		t.Fatal("older configs should inherit grouping by default")
+	}
+	cfg.GroupRepeatedEdits = false
+	if err := Save(tmp, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := Load(p); err != nil || saved.GroupRepeatedEdits {
+		t.Fatalf("grouping opt-out did not persist: %+v, %v", saved, err)
+	}
 }
 
 func TestConfigFindStopsAtNestedGitBoundary(t *testing.T) {
