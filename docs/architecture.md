@@ -1,12 +1,24 @@
 # How HasuGit handles a Git call
 
+[Quickstart](../README.md#quickstart) · [Modes and configuration](configuration.md) · [Safety and recovery](safety.md)
+
 HasuGit delegates repository operations to the installed Git. Its own responsibilities are selecting the repository, protecting local state, shortening review output and measuring what it delivered. One Go executable provides both entry points. [The executable name](../cmd/hgit/main.go) selects the management CLI (`hgit`) or the shim (`git`).
 
 ## Which repository receives the command?
 
 The [shim](../internal/shim/shim.go) resolves the real Git executable and the effective working directory, including `git -C` and directory symlinks. [Configuration discovery](../internal/config/config.go) walks up to the nearest project boundary. A nested `.git` stops the search. With no enabled configuration, ordinary commands go directly to Git.
 
-In an enabled project, two decisions matter independently.
+```text
+Agent runs git through the shim
+  ├─ --real or HASUGIT_OFF=1 → use system Git directly
+  └─ Resolve the directory and look for .hasugit.json
+     ├─ Inactive project → use system Git directly
+     └─ Active project → apply protections and select repository
+        ├─ Remote, interactive or streaming call → direct execution
+        └─ Captured call → select output and record local metrics
+```
+
+Repository selection and output formatting are independent. The table shows how the two choices interact.
 
 | Command in shadow mode | History and index | Output |
 |---|---|---|
@@ -15,7 +27,7 @@ In an enabled project, two decisions matter independently.
 | `git diff --binary` | Shadow | Original Git patch |
 | `git --real diff` | Real | Original Git output |
 
-In `compress-only`, all four commands use the real history. In `passthrough-log`, the shim also leaves the output unchanged. Streaming and interactive commands bypass capture. Remote operations have separate routing rules. For example, shadow mode blocks a direct `git push` by default.
+In `compress-only`, all four commands use the real history. In `passthrough-log`, the shim also leaves the output unchanged. Streaming and interactive commands bypass capture. [Remote operations](safety.md#which-repository-changes) have separate routing rules. Shadow mode blocks a direct `git push` by default and sends `git pull` and `git fetch` to real Git.
 
 ## What does a checkpoint isolate?
 
@@ -36,6 +48,8 @@ For an ordinary diff the [renderer](../internal/compress/diff.go) keeps paths, m
 The [compact log](../internal/compress/log.go) repeats the author's display name on each entry so that a single copied line retains its attribution. It omits the address and skips names that look like email addresses. In the [public 40-commit capture](https://github.com/zuwasi/rtk-token-benchmark/tree/9803a553838ae59e66c31a55295dd57e56a94fe0/out/git_log), all 40 names were available at a cost of 1,738 output tokens, up from 1,511 without names. Git's original output used 7,468. We passed the captured stdout to `compress.Apply` with `log -40` and counted `o200k_base` tokens. For an exact identity field use an explicit Git format.
 
 ## Local measurements
+
+`hgit stats` estimates tokens with a local heuristic. A model-specific tokenizer can change both the size and direction of the estimated savings. The report compares output for the same calls. An agent using plain Git might choose different calls.
 
 For captured commands the shim writes one [event](../internal/metrics/metrics.go) to `.hasu-git/metrics.jsonl`. It records time, mode, subcommand, a shortened argument string, exit status, duration, sizes and estimated tokens. The log can contain private arguments. Git output itself stays out of the event. A failed metrics write does not change Git's exit code. The metrics reader, writer and reset command reject existing symlinks at the metadata directory or log path. These checks assume the paths remain stable during the operation.
 
