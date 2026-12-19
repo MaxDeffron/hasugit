@@ -42,6 +42,27 @@ func TestSingleSummaryLocation(t *testing.T) {
 	}
 }
 
+func TestSuppressedBlankContext(t *testing.T) {
+	// Git's diff.suppressBlankEmpty removes the prefix of blank context.
+	raw := ""
+	for _, name := range []string{"a", "b", "~/c", "~user/d"} {
+		raw += modification(name, "@@ -1,2 +1,2 @@\n\n-before\n+after\n")
+	}
+	cfg := config.Default()
+	if got := CompressDiff(raw, cfg, nil); !strings.Contains(got, "4 modified files") ||
+		!strings.HasSuffix(got, "@@ -1,2 +1,2 @@\n\n-before\n+after\n") {
+		t.Errorf("lost empty context during grouping: %q", got)
+	}
+	cfg.MaxDiffLines = 5
+	got := CompressDiff(raw, cfg, nil)
+	if strings.Count(got, " @-2\n") != 3 || !strings.Contains(got, "git --raw diff -- b '~/c'") {
+		t.Errorf("bad locations or tilde expansion in recovery hint: %q", got)
+	}
+	if quotePathForHint("~user/d") != "'~user/d'" || quoteForHint("HEAD~2") != "HEAD~2" {
+		t.Error("quote only leading tildes")
+	}
+}
+
 func TestSummaryBoundaries(t *testing.T) {
 	cfg := config.Default()
 	cfg.MaxDiffLines = 4

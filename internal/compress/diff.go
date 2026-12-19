@@ -31,6 +31,15 @@ type diffHunk struct {
 	lines  []string
 }
 
+// With diff.suppressBlankEmpty Git emits empty context lines without
+// their leading space. Count them as context while preserving the bytes.
+func hunkLineKind(line string) byte {
+	if line == "" || line == "\r" {
+		return ' '
+	}
+	return line[0]
+}
+
 // CompressShow compresses `git show` output using compact defaults.
 func CompressShow(raw string, cfg config.Config, explicitPaths map[string]bool) string {
 	return CompressShowWithOptions(raw, cfg, DiffOptions{
@@ -296,10 +305,16 @@ func quotePathForHint(p string) string {
 }
 
 func quoteForHint(p string) string {
+	// A leading tilde can expand to a home directory in the shell.
+	needsQuote := strings.HasPrefix(p, "~")
 	for _, c := range p {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._/@+-~^", c)) {
-			return "'" + strings.ReplaceAll(p, "'", "'\\''") + "'"
+			needsQuote = true
+			break
 		}
+	}
+	if needsQuote {
+		return "'" + strings.ReplaceAll(p, "'", "'\\''") + "'"
 	}
 	return p
 }

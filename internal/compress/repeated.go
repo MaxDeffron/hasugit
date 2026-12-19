@@ -72,10 +72,7 @@ func (f diffFile) groupable() bool {
 			return false
 		}
 		for _, line := range h.lines {
-			if line == "" {
-				return false
-			}
-			switch line[0] {
+			switch hunkLineKind(line) {
 			case ' ':
 				oldCount--
 				newCount--

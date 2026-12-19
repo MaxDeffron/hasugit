@@ -60,10 +60,7 @@ func firstEdit(h diffHunk) string {
 		return ""
 	}
 	for _, line := range h.lines {
-		if line == "" {
-			return ""
-		}
-		switch line[0] {
+		switch hunkLineKind(line) {
 		case ' ':
 			old++
 			next++

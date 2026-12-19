@@ -47,6 +47,7 @@ func (ev *Event) LabelRead(dir string, argv, args []string, stdout []byte) {
 // revisions when Git's explicit path separator is absent. Unknown options
 // may themselves consume "--" as a value.
 var headRange = regexp.MustCompile(`^HEAD([~^][0-9]*)*(\.\.\.?HEAD([~^][0-9]*)*)?$`)
+var contextOption = regexp.MustCompile(`^(-U|--unified=)[0-9]+$`)
 
 func reviewScope(args []string) string {
 	broad := true
@@ -58,7 +59,16 @@ func reviewScope(args []string) string {
 			}
 			return "broad"
 		case "--cached", "--staged", "-M", "-C":
+		case "-p", "-u", "--patch", "--binary", "--full-index", "--stat", "--shortstat",
+			"--numstat", "--name-only", "--name-status", "--raw", "--no-color", "-z":
+			// These formats still allow an explicit "-- paths" selection.
+			// Avoid inferring a broad review from the format alone.
+			broad = false
 		default:
+			if contextOption.MatchString(a) {
+				broad = false
+				continue
+			}
 			if strings.HasPrefix(a, "-") {
 				return ""
 			}

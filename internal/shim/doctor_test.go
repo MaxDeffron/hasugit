@@ -115,6 +115,16 @@ func TestDoctor(t *testing.T) {
 	if e := report().Efficiency; e.PartialReviews.Count != 2 || e.BroadRawRereads.Count != 2 || e.OtherRawReads.Count != 0 {
 		t.Fatalf("missing matching full reads after partial range reviews: %+v", e)
 	}
+
+	// Formatting options preserve Git output but do not make a path read broad.
+	run(hgit, "stats", "--reset")
+	run(shim, "diff", "-U0", "pr-base...pr-head", "--", file)
+	run(shim, "diff", "--stat", "pr-base...pr-head", "--", "data")
+	run(shim, "--raw", "diff", "--patch", "pr-base...pr-head", "--", file)
+	run(shim, "diff", "pr-base...pr-head", "--", "data")
+	if e := report().Efficiency; e.TargetedReads.Count != 4 || e.OtherRawReads.Count != 0 {
+		t.Fatalf("unexpected formatted path counts: %+v", e)
+	}
 }
 
 func TestLinkedMetricsStayLocal(t *testing.T) {
