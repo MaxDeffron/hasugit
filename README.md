@@ -1,27 +1,35 @@
-<a href="assets/hasu-mascot.jpg"><img align="right" src="assets/hasu-mascot.jpg" width="35%" alt="Hasu, the HasuGit mascot, reviewing a Git history with her two dogs and cat"></a>
+<p align="center">
+  <a id="hasugit" href="assets/hasu-mascot.jpg">
+    <picture>
+      <source media="(max-width: 640px)" srcset="assets/readme-mobile.jpg">
+      <img src="assets/readme-header.jpg" width="100%" alt="HasuGit (hgit) — Local checkpoints and compact Git diffs for coding agents">
+    </picture>
+  </a>
+</p>
 
-# HasuGit
+<p align="center">
+  <a href="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml"><img src="https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/MaxDeffron/hasugit/releases/latest"><img src="https://img.shields.io/github/v/release/MaxDeffron/hasugit?color=d65e93" alt="Latest release"></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&amp;logoColor=white" alt="Go 1.22+"></a>
+</p>
 
-[![CI](https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MaxDeffron/hasugit/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/MaxDeffron/hasugit?color=d65e93)](https://github.com/MaxDeffron/hasugit/releases/latest)
-[![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](go.mod)
-[![MIT](https://img.shields.io/badge/license-MIT-58c9ba)](LICENSE)
+<p align="center">
+  <strong>Your agent saves drafts in a separate history. You review the diff and squash them into one commit.</strong><br>
+  HasuGit (<code>hgit</code>) works with Git in projects you enable. No daemon, telemetry or external Go dependencies.
+</p>
 
-**Local checkpoints and compact Git diffs for coding agents.**
-
-Let your agent commit drafts locally. Review the changes, then squash the work you approve into one commit on your branch.
-
-HasuGit (`hgit`) works with your existing Git in projects you enable. It ships as one Go executable with no daemon, external Go dependencies or telemetry.
-
-[Install](#quickstart) · [Example](#repeated-edits) · [Benchmarks](#controlled-ab-benchmark) · [Design](docs/architecture.md)
+<p align="center">
+  <a href="#quickstart">Install</a> ·
+  <a href="#repeated-edits">Example</a> ·
+  <a href="#controlled-ab-benchmark">Benchmarks</a> ·
+  <a href="docs/architecture.md">Design</a>
+</p>
 
 ## What's new in v0.3.0
 
-- **Spot the exception.** When several files have identical edits, HasuGit lists all their paths and shows the shared change once. A different edit gets its own entry.
-- **Read selected files together.** Large diffs show where changes start and how to get full patches in one command. Compact `git log` and `git show` retain author names.
-- **Find expensive rereads.** `hgit doctor` reports how often a compact review was followed by a full read.
-
-Across [25 public pull requests](benchmarks/reviewbench/README.md), the median reduction in Git output tokens was **72.5%** for the first diff. Across [three of those PRs](benchmarks/reviewbench/README.md#three-more-reviews), reviewers used **9.3% fewer** Git output tokens in total after follow-up reads. On FastImage, both reviewers read the entire patch again and used **26.1% more** than with Git.
+- **Spot exceptions.** [Repeated edits](#repeated-edits) appear once with every affected path. Different edits get their own entries.
+- **Inspect selected files.** [Large diffs](#finding-changes-in-large-diffs) show where edits start and how to get full patches in one command.
+- **Track rereads.** [`hgit doctor`](#tracking-follow-up-reads) shows how often a compact review led to a full read.
 
 ## Quickstart
 
@@ -373,6 +381,8 @@ HasuGit generates the following `.hasugit.json` with `hgit init`.
 ## Controlled A/B Benchmark
 
 We measured Git output with the `o200k_base` tokenizer during v0.3.0 development. Each experiment answers a different question. The results exclude prompts, model reasoning, tool wrappers and billing effects.
+
+Across [25 public pull requests](benchmarks/reviewbench/README.md), the median reduction in Git output tokens was **72.5%** for the first diff. Across [three of those PRs](benchmarks/reviewbench/README.md#three-more-reviews), reviewers used **9.3% fewer** Git output tokens in total after follow-up reads. On FastImage, both reviewers read the entire patch again and used **26.1% more** than with Git.
 
 | Experiment | What we measured | Result |
 | --- | --- | --- |
